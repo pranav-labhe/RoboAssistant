@@ -1,0 +1,90 @@
+{
+  "_notes": "Replace these ruler/nominal values (in mm) with your Digital Vernier Caliper readings, then re-run build_toy_fcstd.py.",
+  "wall_thickness": 2.6,
+  "clearance_slip": 0.8,
+  "head": {
+    "rx": 52.0,
+    "ry": 38.0,
+    "rz": 38.0,
+    "center_z": 146.0,
+    "ear_pod_x": 40.0,
+    "ear_pod_r": 14.0,
+    "ear_hole_r": 0.9
+  },
+  "display_gmt130": {
+    "pcb_w": 28.0,
+    "pcb_h": 39.0,
+    "total_thickness": 4.2,
+    "top_blue_strip": 4.5,
+    "bottom_blue_chin": 7.5,
+    "glass_w": 26.0,
+    "glass_h": 27.0,
+    "plug_depth_behind_pcb": 16.0,
+    "window_opening_w": 24.4,
+    "window_opening_h": 24.4
+  },
+  "top_switch": {
+    "body_w": 6.0,
+    "body_d": 6.0,
+    "body_h": 5.0,
+    "leg_span_w": 7.6,
+    "reused_button_cap_bore_d": 22.4,
+    "reused_button_flange_d": 24.2
+  },
+  "mic_inmp441": {
+    "pcb_diameter": 14.0,
+    "pcb_thickness": 1.6,
+    "plug_depth_total": 18.0
+  },
+  "torso": {
+    "rx": 50.0,
+    "ry": 48.0,
+    "rz": 44.0,
+    "center_z": 70.0,
+    "bottom_clip_z": 31.0,
+    "neck_bore_d": 26.0,
+    "reused_arm_peg_d": 5.2,
+    "reused_arm_bead_d": 5.9,
+    "reused_arm_socket_d": 6.2,
+    "reused_arm_socket_z": 90.0,
+    "reused_hip_axle_d": 6.8,
+    "reused_hip_axle_x": 15.5,
+    "reused_hip_axle_z": 35.5
+  },
+  "speaker_sunvoice_3740": {
+    "flange_w": 52.5,
+    "flange_h": 52.5,
+    "flange_thickness": 1.5,
+    "magnet_d": 50.0,
+    "total_depth": 35.0,
+    "flange_to_magnet_depth": 31.0,
+    "grille_hole_r": 1.25
+  },
+  "amp_max98357a": {
+    "pcb_w": 18.0,
+    "pcb_h": 19.5,
+    "plug_depth_total": 18.5
+  },
+  "power_hubs_6pin": {
+    "length": 16.0,
+    "width": 10.0,
+    "height_with_plugs": 18.0
+  },
+  "esp32_s3": {
+    "pcb_w": 28.0,
+    "pcb_h": 62.5,
+    "height_with_plugs": 19.0,
+    "usbc_port_w": 12.0,
+    "usbc_port_h": 8.0,
+    "usbc_offset_x": 0.0
+  },
+  "clamshell_joints": {
+    "align_pin_d": 3.4,
+    "align_hole_d": 4.0,
+    "align_pin_len": 6.0,
+    "snap_beam_len": 11.0,
+    "snap_beam_thick": 1.5,
+    "snap_beam_width": 6.5,
+    "snap_hook_undercut": 0.9
+  }
+}
