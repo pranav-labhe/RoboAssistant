@@ -3,12 +3,12 @@
   "wall_thickness": 2.6,
   "clearance_slip": 1.0,
   "head": {
-    "rx": 52.0,
-    "ry": 38.0,
-    "rz": 41.5,
-    "center_z": 160.0,
+    "rx": 56.0,
+    "ry": 40.0,
+    "rz": 43.0,
+    "center_z": 161.0,
     "ear_pod_x": 40.0,
-    "ear_pod_r": 14.0,
+    "ear_pod_r": 0.0,
     "ear_hole_r": 0.9
   },
   "display_gmt130": {
@@ -47,16 +47,16 @@
     "rx": 55.0,
     "ry": 56.0,
     "rz": 46.5,
-    "center_z": 70.0,
-    "bottom_clip_z": 31.0,
+    "center_z": 74.0,
+    "bottom_clip_z": 34.0,
     "neck_bore_d": 26.0,
     "reused_arm_peg_d": 5.4,
     "reused_arm_bead_d": 6.8,
     "reused_arm_socket_d": 6.2,
-    "reused_arm_socket_z": 90.0,
+    "reused_arm_socket_z": 94.0,
     "reused_hip_axle_d": 6.8,
-    "reused_hip_axle_x": 15.5,
-    "reused_hip_axle_z": 35.5
+    "reused_hip_axle_x": 16.5,
+    "reused_hip_axle_z": 38.5
   },
   "speaker_sunvoice_3740": {
     "flange_w": 52.8,
@@ -91,7 +91,7 @@
     "usbc_port_w": 8.7,
     "usbc_port_h": 2.6,
     "usbc_offset_x": 0.0,
-    "_notes": "1.10 in -> 28.1 mm; 2.20+0.22 in -> 61.8 mm; usb 0.34x0.10 in -> 8.7x2.6 mm; pins 0.44 in (11.3 mm) + Dupont plug -> 19.5 mm"
+    "_notes": "1.10 in -> 28.1 mm; 2.20+0.22 in -> 61.8 mm; usb 0.34x0.10 in -> 8.7x2.6 mm; upper-back dual USB-C slot 25.0x11.5 mm exposes both USB-C ports; pins 0.44 in (11.3 mm) + Dupont plug -> 19.5 mm"
   },
   "clamshell_joints": {
     "align_pin_d": 3.4,
