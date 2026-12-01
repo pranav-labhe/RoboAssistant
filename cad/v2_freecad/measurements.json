@@ -1,50 +1,57 @@
 {
-  "_notes": "Replace these ruler/nominal values (in mm) with your Digital Vernier Caliper readings, then re-run build_toy_fcstd.py.",
+  "_notes": "All values in mm. Caliper inch readings converted conservatively at 25.5 mm/in (upper-bound scale variance) + 1.0 mm open slip-fit contingency margin.",
   "wall_thickness": 2.6,
-  "clearance_slip": 0.8,
+  "clearance_slip": 1.0,
   "head": {
     "rx": 52.0,
     "ry": 38.0,
-    "rz": 38.0,
-    "center_z": 146.0,
+    "rz": 41.5,
+    "center_z": 160.0,
     "ear_pod_x": 40.0,
     "ear_pod_r": 14.0,
     "ear_hole_r": 0.9
   },
   "display_gmt130": {
-    "pcb_w": 28.0,
-    "pcb_h": 39.0,
+    "pcb_w": 26.6,
+    "pcb_h": 38.3,
     "total_thickness": 4.2,
     "top_blue_strip": 4.5,
-    "bottom_blue_chin": 7.5,
+    "bottom_blue_chin": 4.2,
     "glass_w": 26.0,
-    "glass_h": 27.0,
-    "plug_depth_behind_pcb": 16.0,
+    "glass_h": 29.8,
+    "plug_depth_behind_pcb": 17.6,
     "window_opening_w": 24.4,
-    "window_opening_h": 24.4
+    "window_opening_h": 24.4,
+    "_notes": "1.04x1.50 in -> 26.6x38.3 mm; z=0.69 in -> 17.6 mm w/ pins; window 24.4x24.4 mm centered on glass"
   },
   "top_switch": {
     "body_w": 6.0,
     "body_d": 6.0,
-    "body_h": 5.0,
-    "leg_span_w": 7.6,
+    "body_h": 3.3,
+    "button_d": 3.3,
+    "button_h": 1.6,
+    "body_plus_button_h": 4.9,
+    "leg_span_w": 8.1,
+    "leg_len_z": 3.3,
+    "total_h_with_legs": 8.0,
     "reused_button_cap_bore_d": 22.4,
     "reused_button_flange_d": 24.2
   },
   "mic_inmp441": {
-    "pcb_diameter": 14.0,
+    "pcb_diameter": 13.1,
     "pcb_thickness": 1.6,
-    "plug_depth_total": 18.0
+    "plug_depth_total": 17.4,
+    "_notes": "0.51 in -> 13.1 mm; depth w/ pins 0.68 in -> 17.4 mm"
   },
   "torso": {
-    "rx": 50.0,
-    "ry": 48.0,
-    "rz": 44.0,
+    "rx": 55.0,
+    "ry": 56.0,
+    "rz": 46.5,
     "center_z": 70.0,
     "bottom_clip_z": 31.0,
     "neck_bore_d": 26.0,
-    "reused_arm_peg_d": 5.2,
-    "reused_arm_bead_d": 5.9,
+    "reused_arm_peg_d": 5.4,
+    "reused_arm_bead_d": 6.8,
     "reused_arm_socket_d": 6.2,
     "reused_arm_socket_z": 90.0,
     "reused_hip_axle_d": 6.8,
@@ -52,31 +59,39 @@
     "reused_hip_axle_z": 35.5
   },
   "speaker_sunvoice_3740": {
-    "flange_w": 52.5,
-    "flange_h": 52.5,
+    "flange_w": 52.8,
+    "flange_h": 52.8,
     "flange_thickness": 1.5,
-    "magnet_d": 50.0,
-    "total_depth": 35.0,
-    "flange_to_magnet_depth": 31.0,
-    "grille_hole_r": 1.25
+    "magnet_d": 45.2,
+    "total_depth": 34.0,
+    "flange_to_magnet_depth": 30.0,
+    "grille_hole_r": 1.25,
+    "_notes": "2.07 in -> 52.8 mm; magnet 1.77 in -> 45.2 mm; depth 1.33 in -> 34.0 mm"
   },
   "amp_max98357a": {
-    "pcb_w": 18.0,
-    "pcb_h": 19.5,
-    "plug_depth_total": 18.5
+    "pcb_w": 17.9,
+    "pcb_h": 18.6,
+    "h_with_pins": 30.6,
+    "plug_depth_total": 31.4,
+    "screw_terminal_w": 7.7,
+    "screw_terminal_d": 5.7,
+    "screw_terminal_h": 9.0,
+    "_notes": "0.70x0.73 in (1.20 in w/ pins) -> 17.9x18.6 (30.6); z depth w/ screw terminal + pins 1.23 in -> 31.4 mm"
   },
   "power_hubs_6pin": {
-    "length": 16.0,
-    "width": 10.0,
-    "height_with_plugs": 18.0
+    "length": 23.8,
+    "width": 16.6,
+    "height_with_plugs": 18.5,
+    "_notes": "0.65x0.93 in -> 16.6x23.8 mm; plug clearance 18.5 mm"
   },
   "esp32_s3": {
-    "pcb_w": 28.0,
-    "pcb_h": 62.5,
-    "height_with_plugs": 19.0,
-    "usbc_port_w": 12.0,
-    "usbc_port_h": 8.0,
-    "usbc_offset_x": 0.0
+    "pcb_w": 28.1,
+    "pcb_h": 61.8,
+    "height_with_plugs": 19.5,
+    "usbc_port_w": 8.7,
+    "usbc_port_h": 2.6,
+    "usbc_offset_x": 0.0,
+    "_notes": "1.10 in -> 28.1 mm; 2.20+0.22 in -> 61.8 mm; usb 0.34x0.10 in -> 8.7x2.6 mm; pins 0.44 in (11.3 mm) + Dupont plug -> 19.5 mm"
   },
   "clamshell_joints": {
     "align_pin_d": 3.4,

@@ -2,7 +2,7 @@
 """
 Export Crisp Watertight Binary .STL Files from `toy_v2_clamshell.FCStd`
 ========================================================================
-Tessellates all 6 parts in `Printable_Shells` using FreeCAD `MeshPart.meshFromShape`
+Tessellates all 10 parts in `Printable_Shells` using FreeCAD `MeshPart.meshFromShape`
 (`LinearDeflection=0.05 mm`, `AngularDeflection=0.15 rad`), drops each part cleanly to
 `Z_min = 0.00 mm`, sanitizes the 80-byte binary header, and verifies watertightness.
 
@@ -74,8 +74,9 @@ def export_all() -> None:
             f"size=({bb.XLength:5.1f} x {bb.YLength:5.1f} x {bb.ZLength:5.1f} mm)"
         )
 
+    n_exported = len(shells_grp.Group)
     App.closeDocument(doc.Name)
-    print(f"\nAll 6 V2 .STL files exported and verified -> {STL_DIR}")
+    print(f"\nAll {n_exported} V2 .STL files exported and verified -> {STL_DIR}")
 
 
 if not globals().get("_V2_STL_EXPORT_RAN"):
