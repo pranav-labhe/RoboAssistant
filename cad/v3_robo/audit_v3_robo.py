@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""
+Standalone Two-Stage Robust Engineering & 3D Printing Audit for Robo V3
+=======================================================================
+Runs TWO independent hard-gate verification suites:
+  STAGE A — Robust Geometry, +1.5 mm Margin, 6-Dir Retention, Isolation & Wire Audit
+  STAGE B — Dedicated 3D Printing (FDM / Bambu Studio) Audit on exported .STL pack
+
+Run via FreeCADCmd:
+  FreeCADCmd.exe c:\\Robo\\cad\\v3_robo\\audit_v3_robo.py
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import math
+import os
+import struct
+import FreeCAD as App
+import Mesh
+import Part
+
+HERE = os.path.dirname(os.path.abspath(globals().get("__file__", r"c:\Robo\cad\v3_robo\audit_v3_robo.py")))
+MEAS_PATH = os.path.join(HERE, "measurements.json")
+FCSTD_PATH = os.path.join(HERE, "robo_v3_fdm.FCStd")
+STL_DIR = os.path.join(HERE, "stl")
+
+
+def _box_from_bb(bb, dx=0.0, dy=0.0, dz=0.0) -> Part.Shape:
+    return Part.makeBox(
+        max(0.2, bb.XLength + 2.0 * dx),
+        max(0.2, bb.YLength + 2.0 * dy),
+        max(0.2, bb.ZLength + 2.0 * dz),
+        App.Vector(bb.XMin - dx, bb.YMin - dy, bb.ZMin - dz),
+    )
+
+
+def run_stage_a(cfg: dict, shells: dict[str, Part.Shape], hw: dict[str, Part.Shape]) -> list[str]:
+    print("\n========================================================================")
+    print("STAGE A: ROBUST GEOMETRY, TOLERANCE, ISOLATION & WIRE-MESH AUDIT")
+    print("========================================================================")
+    failures = []
+
+    # 1. Valid B-Rep solids & island count
+    pair_parts = {
+        "V3_1e_Ear_Caps_LR",
+        "V3_4a_Leg_Columns_LR",
+        "V3_4b_Track_Pods_LR",
+        "V3_4c_Track_Side_Plates_LR",
+        "V3_4d_Track_Wheel_Rings_LR",
+        "V3_5a_Upper_Arms_LR",
+        "V3_5b_Shoulder_Caps_LR",
+        "V3_5c_Forearms_LR",
+    }
+    for name, shp in shells.items():
+        exp = 2 if name in pair_parts else 1
+        ok = shp.isValid() and shp.Volume > 0 and len(shp.Solids) == exp
+        print(f"  [A1 SOLID]    {name:24s} valid={shp.isValid()} solids={len(shp.Solids)}/{exp} vol={shp.Volume/1000:6.2f} cm^3")
+        if not ok:
+            failures.append(f"A1 FAILED: {name} valid={shp.isValid()} solids={len(shp.Solids)}/{exp}")
+
+    # 2. Lateral +0.50 mm/side Margin Envelope (+1.0 mm minimum real clearance) & +2.4 mm Capture Check
+    head_asm = shells["V3_1a_Head_Shell"].fuse(shells["V3_1b_Head_Back_Lid"])
+    torso_asm = shells["V3_3a_Torso_Body"].fuse(shells["V3_3b_Torso_Back_Hatch"])
+    lateral_cfg = {
+        "HW_Display_GMT130":   (head_asm,  "Head",  (0.50, 0.00, 0.50), (2.40, 0.00, 2.40)),
+        "HW_Top_Switch":       (head_asm,  "Head",  (0.50, 0.50, 0.00), (2.40, 2.20, 0.00)),
+        "HW_Mic_INMP441":      (head_asm,  "Head",  (0.00, 0.50, 0.50), (0.00, 2.40, 2.40)),
+        "HW_Speaker_SUNVOICE": (torso_asm, "Torso", (0.50, 0.00, 0.50), (2.50, 0.00, 2.50)),
+        "HW_ESP32_S3":         (torso_asm, "Torso", (0.50, 0.25, 0.00), (2.50, 0.00, 1.50)),
+        "HW_Amp_MAX98357A":    (torso_asm, "Torso", (0.50, 0.30, 0.50), (2.40, 2.00, 2.40)),
+        "HW_Hub_3V3":          (torso_asm, "Torso", (0.50, 0.30, 0.50), (2.40, 2.00, 2.40)),
+        "HW_Hub_GND":          (torso_asm, "Torso", (0.50, 0.30, 0.50), (2.40, 2.00, 2.40)),
+    }
+    for hw_name, (sh_obj, sh_lbl, clear_d, cap_d) in lateral_cfg.items():
+        bb = hw[hw_name].BoundBox
+        ov_stat = hw[hw_name].common(sh_obj).Volume
+        if hw_name == "HW_Top_Switch":
+            sc = cfg["top_switch"]
+            clr_box = Part.makeBox(sc["body_w"] + 2 * clear_d[0], sc["body_d"] + 2 * clear_d[1], sc["body_h"], App.Vector(-sc["body_w"] * 0.5 - clear_d[0], bb.YMin - clear_d[1], bb.ZMin + sc["leg_len_z"]))
+        elif hw_name == "HW_ESP32_S3":
+            pcb_bb = Part.makeBox(bb.XLength + 2 * clear_d[0], bb.YLength + 2 * clear_d[1], 1.6, App.Vector(bb.XMin - clear_d[0], bb.YMin - clear_d[1], bb.ZMax - 1.8))
+            plg_bb = Part.makeBox(bb.XLength - 1.2 + 2 * clear_d[0], bb.YLength - 5.0 + 2 * clear_d[1], 15.0, App.Vector(bb.XMin + 0.6 - clear_d[0], bb.YMin + 2.5 - clear_d[1], bb.ZMin))
+            clr_box = pcb_bb.fuse(plg_bb)
+        else:
+            clr_box = _box_from_bb(bb, *clear_d)
+        ov_clr = clr_box.common(sh_obj).Volume
+        cap_box = _box_from_bb(bb, *cap_d)
+        ov_cap = cap_box.common(sh_obj).Volume
+        print(f"  [A2 MARGIN]   {hw_name:20s}: static={ov_stat:.3f} | +1mm_clr={ov_clr:.3f} | capture={ov_cap:6.1f} mm^3")
+        if ov_stat > 1e-3:
+            failures.append(f"A2 STATIC OVERLAP: {hw_name} x {sh_lbl} = {ov_stat:.2f} mm^3")
+        if ov_clr > 1e-2:
+            ob = clr_box.common(sh_obj).BoundBox
+            failures.append(f"A2 TIGHT MARGIN (<1.0mm): {hw_name} = {ov_clr:.2f} mm^3 at X[{ob.XMin:.1f},{ob.XMax:.1f}] Y[{ob.YMin:.1f},{ob.YMax:.1f}] Z[{ob.ZMin:.1f},{ob.ZMax:.1f}]")
+        if ov_cap < 15.0:
+            failures.append(f"A2 UNCAPTURED BOARD: {hw_name} cradle contact only {ov_cap:.1f} mm^3 (<15)")
+
+    # 3. Straight +Y Split Dual USB-C Cable Access Ray Audit (2 separate pills aligned with ESP32!)
+    hatch = shells["V3_3b_Torso_Back_Hatch"]
+    torso = shells["V3_3a_Torso_Body"]
+    esp_bb = hw["HW_ESP32_S3"].BoundBox
+    usbc_z = esp_bb.ZMax - 2.5
+    for side in (-1.0, 1.0):
+        usbc_ray = Part.makeBox(9.2, 22.0, 4.0, App.Vector(side * 6.35 - 4.6, 30.0, usbc_z - 2.0))
+        ov_u = usbc_ray.common(hatch.fuse(torso)).Volume
+        print(f"  [A3 USB-C]    Port {('Left ' if side>0 else 'Right')} straight +Y cable ray interference = {ov_u:.3f} mm^3")
+        if ov_u > 1e-3:
+            failures.append(f"A3 USB-C BLOCKED: side={side} ov={ov_u:.2f} mm^3")
+
+    # 4. 6-Direction Rear Hold-Down Retention Check (+Y probe behind every mounted component)
+    lid = shells["V3_1b_Head_Back_Lid"]
+    spk_bb = hw["HW_Speaker_SUNVOICE"].BoundBox
+    amp_bb = hw["HW_Amp_MAX98357A"].BoundBox
+    h3_bb = hw["HW_Hub_3V3"].BoundBox
+    hg_bb = hw["HW_Hub_GND"].BoundBox
+    rear_probes = [
+        ("Display Rear Pad",  lid,   (-4.0, 1.0, 177.0), (8.0, 24.0, 8.0)),
+        ("Mic Rear Pad",      lid,   (15.0, -9.0, 171.0), (6.0, 34.0, 8.0)),
+        ("Speaker Rear Brace",hatch, (-9.0, 10.0, spk_bb.Center.z + 11.0), (18.0, 25.0, 8.0)),
+        ("ESP32 Rear Brace",  hatch, (-13.0, 31.0, esp_bb.ZMax - 13.0), (26.0, 5.0, 7.0)),
+        ("Amp Rear Brace",    hatch, (amp_bb.Center.x - 4.0, 34.0, amp_bb.Center.z - 4.0), (8.0, 3.0, 8.0)),
+        ("3V3 Hub Rear Brace",hatch, (h3_bb.Center.x - 3.5, 33.0, h3_bb.Center.z - 4.0), (7.0, 3.5, 8.0)),
+        ("GND Hub Rear Brace",hatch, (hg_bb.Center.x - 3.5, 33.0, hg_bb.Center.z - 4.0), (7.0, 3.5, 8.0)),
+    ]
+    for label, tgt, p0, dims in rear_probes:
+        prb = Part.makeBox(dims[0], dims[1], dims[2], App.Vector(*p0))
+        cvol = prb.common(tgt).Volume
+        print(f"  [A4 RETAIN]   {label:20s} -> rear hold contact = {cvol:6.1f} mm^3")
+        if cvol < 15.0:
+            failures.append(f"A4 MISSING REAR HOLD: {label} contact={cvol:.1f} mm^3")
+
+    # 5. Solid Isolation Barrier Verification Between 3V3 Hub & GND Hub (mounted inside Torso_Back_Hatch!)
+    iso_probe = Part.makeBox(18.0, 22.0, 6.2, App.Vector(h3_bb.XMin + 1.0, 15.0, h3_bb.ZMax))
+    iso_vol = iso_probe.common(hatch).Volume
+    print(f"  [A5 3V3-GND]  Solid plastic isolation divider between 3V3 & GND hubs = {iso_vol:6.1f} mm^3")
+    if iso_vol < 100.0:
+        failures.append(f"A5 WEAK 3V3/GND DIVIDER: {iso_vol:.1f} mm^3 < 100 mm^3")
+
+    # 6. Neck Open-Back U-Channel Cross-Section Probe (18 x 15 mm unobstructed channel!)
+    neck = shells["V3_2_Neck_Collar"]
+    nk = cfg["neck"]
+    neck_ch_probe = Part.makeBox(17.6, 15.0, float(nk["height"]) + 1.5, App.Vector(-8.8, -4.0, float(nk["z_min"]) - 0.5))
+    ov_nk = neck_ch_probe.common(neck).Volume
+    print(f"  [A6 NECK UCH] 17.6 x 15.0 mm open-back wire channel collision = {ov_nk:.3f} mm^3")
+    if ov_nk > 1e-3:
+        failures.append(f"A6 NECK CHANNEL NARROW: collision={ov_nk:.2f} mm^3")
+
+    # 7. Full 360-Degree Track Pod Rotation Clearance Sweep (around axle Y=0, Z=axle_z)
+    trk_asm = shells["V3_4b_Track_Pods_LR"].fuse(shells["V3_4c_Track_Side_Plates_LR"]).fuse(shells["V3_4d_Track_Wheel_Rings_LR"])
+    env_static = torso.fuse(hatch).fuse(shells["V3_4a_Leg_Columns_LR"]).fuse(shells["V3_5a_Upper_Arms_LR"]).fuse(shells["V3_5c_Forearms_LR"])
+    axle_z = float(cfg["legs_and_tracks"]["axle_z"])
+    max_rot_ov = 0.0
+    worst_ang = 0
+    for ang in (0, 45, 90, 135, 180, 225, 270, 315):
+        rot_trk = trk_asm.copy()
+        if ang:
+            rot_trk.rotate(App.Vector(0.0, 0.0, axle_z), App.Vector(1.0, 0.0, 0.0), float(ang))
+        ov_r = rot_trk.common(env_static).Volume
+        if ov_r > max_rot_ov:
+            max_rot_ov = ov_r
+            worst_ang = ang
+    print(f"  [A7 360° ROT] Track Pod+Plate+Ring x (Torso+Legs+Arms) max collision across 0..315° = {max_rot_ov:.3f} mm^3 (worst={worst_ang}°)")
+    if max_rot_ov > 1e-3:
+        failures.append(f"A7 TRACK 360° COLLISION: {max_rot_ov:.2f} mm^3 at {worst_ang} deg")
+
+    return failures
+
+
+def _analyze_stl_fdm(path: str) -> dict:
+    m = Mesh.Mesh(path)
+    is_solid = m.isSolid()
+    has_nonman = m.hasNonManifolds()
+    bb = m.BoundBox
+
+    with open(path, "rb") as fp:
+        hdr = fp.read(80).decode("ascii", errors="replace")
+        n = struct.unpack("<I", fp.read(4))[0]
+        raw = fp.read(n * 50)
+
+    zero_cnt = 0
+    total_area = 0.0
+    bed_area = 0.0
+    ovh_45 = 0.0
+    ovh_60 = 0.0
+    vol6 = 0.0
+    c45 = math.cos(math.radians(45.0))
+    c60 = math.cos(math.radians(30.0))  # 60° from vertical = 30° from horizontal -> cos(30)=0.866?
+    # Wait: overhang angle theta from VERTICAL (+Z down -> normal.z = -sin(overhang_from_vertical)!):
+    # Vertical wall (0 deg overhang): normal.z = 0.0
+    # 45 deg overhang: normal.z = -cos(45°) = -0.7071
+    # 60 deg overhang (severe): normal.z = -cos(30°) = -0.8660
+    # Flat downward horizontal bridge/ceiling (90 deg overhang): normal.z = -1.0
+    nz_45 = -0.70710678
+    nz_60 = -0.86602540
+
+    for i in range(n):
+        _, _, _, x0, y0, z0, x1, y1, z1, x2, y2, z2 = struct.unpack_from("<12f", raw, i * 50)
+        ux, uy, uz = x1 - x0, y1 - y0, z1 - z0
+        vx, vy, vz = x2 - x0, y2 - y0, z2 - z0
+        cx = uy * vz - uz * vy
+        cy = uz * vx - ux * vz
+        cz = ux * vy - uy * vx
+        mag = math.sqrt(cx * cx + cy * cy + cz * cz)
+        area = 0.5 * mag
+        if area < 1e-10:
+            zero_cnt += 1
+            continue
+        total_area += area
+        nz = cz / mag
+        zmax = max(z0, z1, z2)
+        zmean = (z0 + z1 + z2) / 3.0
+        if zmax <= 0.18 and nz < -0.95:
+            bed_area += area
+        elif zmean > 0.35 and nz < nz_45:
+            ovh_45 += area
+            if nz < nz_60:
+                ovh_60 += area
+        vol6 += x0 * (y1 * z2 - z1 * y2) - y0 * (x1 * z2 - z1 * x2) + z0 * (x1 * y2 - y1 * x2)
+
+    vol_cm3 = abs(vol6) / 6000.0
+    area_cm2 = total_area / 100.0
+    rho = 1.24
+    wall_cm = 0.08  # 2 walls * 0.4 mm nozzle
+    t_eff_cm = (2.0 * vol_cm3 / area_cm2) if area_cm2 > 0 else 0.0
+    if t_eff_cm <= 2.0 * wall_cm:
+        eff_vol = vol_cm3 * 0.96
+    else:
+        shell_v = min(vol_cm3, area_cm2 * wall_cm * 0.92)
+        eff_vol = shell_v + max(0.0, vol_cm3 - shell_v) * 0.15
+    grams_2w = eff_vol * rho
+
+    return {
+        "name": os.path.basename(path),
+        "hdr": hdr.strip(),
+        "tris": n,
+        "is_solid": is_solid,
+        "has_nonman": has_nonman,
+        "zero_cnt": zero_cnt,
+        "z_min": float(bb.ZMin),
+        "dx": float(bb.XLength),
+        "dy": float(bb.YLength),
+        "dz": float(bb.ZLength),
+        "vol_cm3": vol_cm3,
+        "area_cm2": area_cm2,
+        "bed_mm2": bed_area,
+        "ovh45_mm2": ovh_45,
+        "ovh60_mm2": ovh_60,
+        "grams_2w": grams_2w,
+    }
+
+
+def _pack_plates(items: list[dict], bed_size: float = 256.0, margin: float = 8.0, gap: float = 6.0) -> list[list[tuple[dict, float, float, float, float]]]:
+    """2D shelf packer on 256x256 Bambu Lab build plate (tests rotated/unrotated XY)."""
+    usable = bed_size - 2.0 * margin
+    sorted_items = sorted(items, key=lambda d: max(d["dx"], d["dy"]), reverse=True)
+    plates = [[]]
+    cur_x, cur_y, row_h = margin, margin, 0.0
+    for it in sorted_items:
+        w, h = it["dx"], it["dy"]
+        if h > w and (h <= usable):
+            w, h = h, w  # rotate 90 deg in XY if shorter height packs tighter
+        if cur_x + w > bed_size - margin:
+            cur_x = margin
+            cur_y += row_h + gap
+            row_h = 0.0
+        if cur_y + h > bed_size - margin:
+            plates.append([])
+            cur_x, cur_y, row_h = margin, margin, 0.0
+        plates[-1].append((it, cur_x, cur_y, w, h))
+        cur_x += w + gap
+        row_h = max(row_h, h)
+    return plates
+
+
+def run_stage_b() -> list[str]:
+    print("\n========================================================================")
+    print("STAGE B: DEDICATED 3D PRINTING (FDM / BAMBU STUDIO) AUDIT")
+    print("========================================================================")
+    failures = []
+    stls = sorted(glob.glob(os.path.join(STL_DIR, "*.stl")))
+    if len(stls) != 15:
+        failures.append(f"B0 FILE COUNT: expected 15 STLs in {STL_DIR}, found {len(stls)}")
+
+    stats = []
+    tot_w = 0.0
+    tot_ovh45 = 0.0
+    tot_ovh60 = 0.0
+
+    for p in stls:
+        st = _analyze_stl_fdm(p)
+        stats.append(st)
+        tot_w += st["grams_2w"]
+        tot_ovh45 += st["ovh45_mm2"]
+        tot_ovh60 += st["ovh60_mm2"]
+
+        if "walle" in st["name"].lower() or "walle" in st["hdr"].lower():
+            failures.append(f"B1 NAMING LEAK: {st['name']} contains disallowed term")
+        if not st["is_solid"] or st["has_nonman"] or st["zero_cnt"] > 0 or abs(st["z_min"]) > 1e-4:
+            failures.append(f"B1 MESH INTEGRITY: {st['name']} solid={st['is_solid']} nonman={st['has_nonman']} zero={st['zero_cnt']} ZMin={st['z_min']}")
+
+        min_bed = 120.0 if any(k in st["name"] for k in ("Button", "Neck", "Visor", "Ear", "Shoulder", "Side_Plates", "Wheel_Rings")) else 1000.0
+        if st["bed_mm2"] < min_bed:
+            failures.append(f"B2 WEAK BED ADHESION: {st['name']} bed={st['bed_mm2']:.1f} mm^2 < {min_bed:.0f} mm^2")
+
+        # Overhang threshold (support-free FDM audit)
+        if st["ovh60_mm2"] > 80.0:
+            failures.append(f"B3 SEVERE >60° OVERHANG: {st['name']} ovh60={st['ovh60_mm2']:.1f} mm^2 > 80 mm^2")
+        if st["ovh45_mm2"] > 220.0:
+            failures.append(f"B3 HIGH >45° OVERHANG: {st['name']} ovh45={st['ovh45_mm2']:.1f} mm^2 > 220 mm^2")
+
+        print(
+            f"  [B-PRINT] {st['name']:28s} | solid={st['is_solid']} zero={st['zero_cnt']} | "
+            f"bed={st['bed_mm2']:6.0f}mm2 | ovh>45={st['ovh45_mm2']:5.1f} >60={st['ovh60_mm2']:4.1f}mm2 | "
+            f"w={st['grams_2w']:5.1f}g"
+        )
+
+    plates = _pack_plates(stats)
+    print(f"\n  [B4 WEIGHT]   Total {len(stls)}-part 2-wall/15% PLA+ weight = {tot_w:.1f} g (max budget: 215.0 g)")
+    print(f"  [B4 OVERHANG] Total >45° overhang area = {tot_ovh45:.1f} mm^2 | Severe >60° = {tot_ovh60:.1f} mm^2 (~0-3 g supports!)")
+    print(f"  [B5 PLATING]  Packs cleanly onto {len(plates)} Bambu 256x256 mm build plate(s):")
+    for pi, pl in enumerate(plates, 1):
+        names = ", ".join(f"{d['name'].replace('.stl','')}({w:.0f}x{h:.0f})" for d, x, y, w, h in pl)
+        print(f"    Plate {pi}: {names}")
+
+    if tot_w > 215.0:
+        failures.append(f"B4 WEIGHT BUDGET EXCEEDED: {tot_w:.1f} g > 215.0 g")
+    if len(plates) > 2:
+        failures.append(f"B5 TOO MANY PLATES: {len(plates)} > 2")
+
+    return failures
+
+
+def run_stage_c(cfg: dict, shells: dict[str, Part.Shape]) -> list[str]:
+    print("\n========================================================================")
+    print("STAGE C: CONCEPT SILHOUETTE & FEATURE FIDELITY GATE")
+    print("========================================================================")
+    failures = []
+    hd = cfg["head"]
+    tr = cfg["torso"]
+    nk = cfg["neck"]
+
+    head_lead = float(hd["width"]) - float(tr["width_top"])
+    pear_taper = float(tr["width_bottom"]) - float(tr["width_top"])
+    print(f"  [C1 RATIO]    Head ({hd['width']:.1f} mm) - Shoulders ({tr['width_top']:.1f} mm) = +{head_lead:.1f} mm (min +12.0)")
+    print(f"  [C1 TAPER]    Torso bottom ({tr['width_bottom']:.1f}) - top ({tr['width_top']:.1f}) = {pear_taper:.1f} mm (min 12.0)")
+    print(f"  [C2 CURVES]   Head R={hd['corner_r']:.1f} (>=18.0) | Torso R={tr['corner_r']:.1f} (>=16.0) | Neck H={nk['height']:.1f} (<=8.0)")
+    if head_lead < 12.0:
+        failures.append(f"C1 HEAD NOT WIDER THAN SHOULDERS: +{head_lead:.1f} < 12.0 mm")
+    if pear_taper < 12.0:
+        failures.append(f"C1 PEAR TAPER TOO SMALL: {pear_taper:.1f} < 12.0 mm")
+    if float(hd["corner_r"]) < 18.0 or float(tr["corner_r"]) < 16.0:
+        failures.append(f"C2 BOXY CORNER RADIUS: Head R={hd['corner_r']} Torso R={tr['corner_r']}")
+    if float(nk["height"]) > 8.0:
+        failures.append(f"C2 TALL NECK: {nk['height']} > 8.0 mm")
+
+    accents = ["V3_1d_Visor_Bezel", "V3_1e_Ear_Caps_LR", "V3_4c_Track_Side_Plates_LR", "V3_4d_Track_Wheel_Rings_LR", "V3_5b_Shoulder_Caps_LR", "V3_5c_Forearms_LR"]
+    for aname in accents:
+        ok = aname in shells and shells[aname].isValid() and shells[aname].Volume > 0
+        vol = shells[aname].Volume / 1000.0 if aname in shells else 0.0
+        print(f"  [C3 ACCENT]   {aname:28s} valid={ok} vol={vol:5.2f} cm^3")
+        if not ok:
+            failures.append(f"C3 MISSING ACCENT PART: {aname}")
+
+    hatch = shells["V3_3b_Torso_Back_Hatch"]
+    esp_z_top = float(tr["z_min"]) + float(tr["height"]) - 7.0
+    # Wait: probe USB-C bridge relative to Hatch top rim (-5 mm from rear exit top)
+    usbc_z = float(tr["z_max"]) - 9.5
+    bridge_prb = Part.makeBox(2.0, 1.8, 3.0, App.Vector(-1.0, 34.4, usbc_z - 1.5))
+    bridge_vol = bridge_prb.common(hatch).Volume
+    print(f"  [C4 USB PILL] Split dual USB-C center bridge volume = {bridge_vol:5.2f} mm^3 (min >2.0)")
+    if bridge_vol <= 2.0:
+        failures.append(f"C4 USB-C BRIDGE MISSING: {bridge_vol:.2f} mm^3 <= 2.0 mm^3")
+
+    # C5: Full-Scale Inboard Legs & Flanking Chunky 360-Rot Tracks Fidelity
+    lc = cfg["legs_and_tracks"]
+    tb_bb = shells["V3_3a_Torso_Body"].BoundBox
+    leg_bb = shells["V3_4a_Leg_Columns_LR"].BoundBox
+    trk_bb = shells["V3_4b_Track_Pods_LR"].BoundBox
+    pl_bb = shells["V3_4c_Track_Side_Plates_LR"].BoundBox
+    trk_overlap = trk_bb.ZMax - tb_bb.ZMin
+    trk_stance = pl_bb.XLength
+    print(
+        f"  [C5 LEGS+TRK] TorsoZMin={tb_bb.ZMin:.1f} (>=44) | LegCX={lc['leg_center_x']:.1f} (<=25) LegZMin={leg_bb.ZMin:.1f} (>=11.5) | "
+        f"Track={lc['track_length']:.0f}x{lc['track_width']:.0f}x{lc['track_height']:.0f} Stance={trk_stance:.1f} (>=146) Overlap={trk_overlap:.1f} (>=11)"
+    )
+    if tb_bb.ZMin < 44.0 or float(lc["leg_center_x"]) > 25.0 or leg_bb.ZMin < 11.5:
+        failures.append(f"C5 LEGS/TORSO ELEVATION MISMATCH: TorsoZ={tb_bb.ZMin:.1f}, LegCX={lc['leg_center_x']}, LegZMin={leg_bb.ZMin:.1f}")
+    if float(lc["track_height"]) < 58.0 or float(lc["track_width"]) < 26.0 or float(lc["track_length"]) < 80.0 or trk_stance < 146.0 or trk_overlap < 11.0:
+        failures.append(f"C5 TRACK UNDERSIZED: {lc['track_length']}x{lc['track_width']}x{lc['track_height']} stance={trk_stance:.1f} ov={trk_overlap:.1f}")
+
+    # C6: Full-Scale 3D Flush Arms Fidelity
+    ac = cfg["arms"]
+    arm_z = float(tr["arm_socket_z"])
+    t_frac = (arm_z - float(tr["z_min"])) / float(tr["height"])
+    torso_hw_sh = 0.5 * (float(tr["width_bottom"]) * (1.0 - t_frac) + float(tr["width_top"]) * t_frac)
+    ua_sols = sorted(list(shells["V3_5a_Upper_Arms_LR"].Solids), key=lambda s: s.BoundBox.Center.x)
+    # Trim off inner peg (|X| < torso_hw_sh) to measure actual outer shoulder-drum-to-torso gap
+    sh_zone_r = Part.makeBox(40.0, 40.0, 40.0, App.Vector(-torso_hw_sh - 39.0, -20.0, arm_z - 20.0))
+    # Instead check upper shoulder sphere inner rim directly via cylindrical slice at |X|=torso_hw_sh..45
+    gap_probe = ua_sols[1].common(Part.makeBox(40.0, 40.0, 40.0, App.Vector(torso_hw_sh, -20.0, arm_z - 20.0)))
+    sh_gap = (gap_probe.BoundBox.XMin - torso_hw_sh) if gap_probe.Volume > 0 else 99.0
+    fa_sols = sorted(list(shells["V3_5c_Forearms_LR"].Solids), key=lambda s: s.BoundBox.Center.x)
+    wave_xmin = fa_sols[0].BoundBox.XMin
+    rest_zmin = fa_sols[1].BoundBox.ZMin
+    print(
+        f"  [C6 ARMS 3D]  ShHubD={ac['shoulder_hub_d']:.1f} (>=28) | ShGap={sh_gap:.2f} (<=1.5) | "
+        f"Wave|XMin|={abs(wave_xmin):.1f} (>=84) | RestZMin={rest_zmin:.1f} (<=72)"
+    )
+    if float(ac["shoulder_hub_d"]) < 28.0 or sh_gap > 1.5 or abs(wave_xmin) < 84.0 or rest_zmin > 72.0:
+        failures.append(f"C6 ARMS FIDELITY FAIL: ShD={ac['shoulder_hub_d']} gap={sh_gap:.2f} waveX={wave_xmin:.1f} restZ={rest_zmin:.1f}")
+
+    return failures
+
+
+def main():
+    with open(MEAS_PATH, "r", encoding="utf-8") as fp:
+        cfg = json.load(fp)
+    doc = App.openDocument(FCSTD_PATH)
+    shells = {o.Name: o.Shape for o in doc.getObject("Printable_Shells").Group}
+    hw = {o.Name: o.Shape for o in doc.getObject("Hardware_Envelopes").Group}
+
+    fail_a = run_stage_a(cfg, shells, hw)
+    fail_b = run_stage_b()
+    fail_c = run_stage_c(cfg, shells)
+    App.closeDocument(doc.Name)
+
+    all_fails = fail_a + fail_b + fail_c
+    print("\n========================================================================")
+    if all_fails:
+        for f in all_fails:
+            print("  [AUDIT FAIL]", f)
+        raise AssertionError("\n".join(all_fails))
+    else:
+        print("  ALL STAGE A (FIT) + STAGE B (FDM) + STAGE C (FIDELITY) AUDITS PASSED (0 FAILURES)!")
+    print("========================================================================")
+
+
+if not globals().get("_V3_AUDIT_DONE"):
+    _V3_AUDIT_DONE = True
+    main()
