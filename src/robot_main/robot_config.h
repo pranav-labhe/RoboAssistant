@@ -70,7 +70,7 @@ static void configSetDefaults(RobotConfig& c) {
     c.geminiKey    = DIRECT_GEMINI_API_KEY;
     c.sttModel     = "gemini-3.1-flash-lite";
     c.llmModel     = "gemini-3.1-flash-lite";
-    c.ttsModel     = "gemini-3.8-flash-tts";
+    c.ttsModel     = "gemini-2.5-flash-preview-tts";
     c.ttsVoice     = "Puck";
     c.chitUrl      = "https://api.chitt.online";
     c.chitKey      = DIRECT_CHIT_API_KEY;

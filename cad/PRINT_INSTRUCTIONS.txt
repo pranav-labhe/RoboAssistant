@@ -1,0 +1,28 @@
+================================================================================
+Toy — 3D Printing Shop Specification Sheet (Single Build Plate)
+================================================================================
+File to Print     : 0_ALL_9_PARTS_SINGLE_PLATE.stl (ONLY this 1 STL file)
+Units / Scale     : MILLIMETERS (1:1 scale — DO NOT RESIZE OR AUTO-SCALE!)
+Build Plate Size  : 191.5 x 194.2 x 70.4 mm (fits standard 220 x 220 mm bed)
+Plate Layout      : 9 separated snap-fit parts seated flat at Z = 0.00 mm
+                    with 7.0 mm minimum clearance between every part
+Solid Mesh Volume : 156.35 cm³ (~186.4 g estimated sliced weight w/ supports)
+
+1. FILAMENT COLOR & MATERIAL
+--------------------------------------------------------------------------------
+- Material        : Standard PLA+ (or PLA)
+- Color           : ALL parts in ONE single color — Matte White PLA+
+                    (Print entire plate as 1 batch; no filament swap needed)
+
+2. RECOMMENDED SLICER SETTINGS (CRITICAL FOR SNAP-LOCKS & WALL FLEX)
+--------------------------------------------------------------------------------
+- Layer Height    : 0.20 mm
+- Wall/Perimeters : 3 walls (1.2 mm) — required for strong compliant snap-clips
+- Infill          : 15% Gyroid (or Grid)
+- Supports        : Tree Supports (Touching Buildplate Only)
+                    * Please ensure supports stay inside each part's boundary
+                      and do not fuse adjacent parts across the 7 mm gaps.
+- Bed Adhesion    : Optional thin skirt/brim only if needed on small parts
+- Orientation     : Print flat as pre-arranged in the STL (do not rotate parts)
+- Reference Render: See `single_plate_preview.png` included in this archive.
+================================================================================

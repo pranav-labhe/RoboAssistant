@@ -50,6 +50,8 @@ static volatile RobotState      g_robotState       = STATE_BOOT;
 static volatile RobotExpression g_activeExpression = EXPR_NEUTRAL;
 static volatile int32_t         g_speechBouncePx   = 0; // 0..18 px vertical bounce during speech
 static volatile uint32_t        g_servoWaveStartMs = 0; // Non-blocking servo wave start timestamp (0 = idle)
+static volatile bool            g_robotAwake       = true; // false = sleeping, waiting for "Hey Robo"
+static uint32_t                 g_awakeLastActivityMs = 0;
 
 static constexpr i2s_port_t MIC_I2S_PORT       = I2S_NUM_0;
 static constexpr i2s_port_t AMP_I2S_PORT       = I2S_NUM_1;
@@ -63,13 +65,18 @@ static constexpr int        MIC_BIT_SHIFT      = 11;
 static constexpr float      PLAYBACK_VOLUME    = 0.35f;
 static constexpr size_t     PREBUFFER_BYTES    = TTS_DEFAULT_RATE * 2 * 400 / 1000;    // 400 ms @ 24 kHz (19.2 KB)
 
-// Hands-Free Half-Duplex VAD Parameters
+// Hands-Free Half-Duplex VAD Parameters (exact committed HEAD baseline)
 static constexpr size_t     VAD_PREROLL_SAMPLES          = (MIC_SAMPLE_RATE * 250) / 1000; // 250 ms pre-roll (4,000 samples)
 static constexpr uint32_t   VAD_ONSET_FRAMES_REQUIRED    = 6;                              // 6 x 16 ms = 96 ms speech onset
 static constexpr uint32_t   VAD_SILENCE_HANGOVER_MS      = 600;                            // Stop 600 ms after speech ends
 static constexpr uint32_t   VAD_POST_PLAYBACK_COOLDOWN_MS = 450;                           // Half-duplex deaf window after TTS
 static constexpr int32_t    VAD_MIN_RMS_THRESHOLD        = 1000;
 static constexpr int32_t    VAD_MAX_VALID_AMBIENT_RMS    = 6000;
+
+// Wake-word gate (Direct Gemini mode only — Option 2 offline TFLite)
+static constexpr uint32_t   WAKE_WINDOW_IDLE_MS          = 120000;                         // 2 min silence -> back to sleep
+
+static bool wakeGateActive() { return g_cfg.mode == "direct" && g_cfg.llm == "gemini"; }
 
 static int16_t* g_recordPsramBuf  = nullptr;
 static int16_t* g_prerollPsramBuf = nullptr;
@@ -173,6 +180,17 @@ static void renderFaceFrame(RobotState state, uint32_t nowMs) {
             break;
         }
         case STATE_IDLE: {
+            if (!g_robotAwake) {
+                const uint16_t dimCyan = g_tft.color565(0, 110, 130);
+                int breathe = static_cast<int>(3.0f * sinf(nowMs * 0.002f));
+                g_faceSprite.fillRoundRect(leftX - 26, eyeY + breathe - 3, 52, 6, 3, dimCyan);
+                g_faceSprite.fillRoundRect(rightX - 26, eyeY + breathe - 3, 52, 6, 3, dimCyan);
+                int zPhase = (nowMs / 60) % 40;
+                g_faceSprite.setTextColor(dimCyan);
+                g_faceSprite.setTextSize(2);
+                g_faceSprite.drawString("z", 196 + zPhase / 4, 30 - zPhase / 2);
+                break;
+            }
             uint32_t blinkCycle = nowMs % 3400;
             if (blinkCycle < 80) {
                 eyeH = 64 - static_cast<int>((blinkCycle * 58) / 80);
@@ -534,7 +552,8 @@ static bool ensureWiFiAndClock() {
     return time(nullptr) > 1700000000;
 }
 
-static int32_t readAndFilterMicChunk(int16_t* outSamples, size_t maxSamples, size_t& outCount) {
+static int32_t readAndFilterMicChunk(int16_t* outSamples, size_t maxSamples, size_t& outCount,
+                                     int16_t* outWakeSamples = nullptr) {
     int32_t rawBuf[IO_CHUNK_SAMPLES];
     size_t bytesRead = 0;
     outCount = 0;
@@ -550,6 +569,12 @@ static int32_t readAndFilterMicChunk(int16_t* outSamples, size_t maxSamples, siz
         int32_t y = (x - g_prevX) + ((g_prevY * 255) >> 8);
         g_prevX = x;
         g_prevY = y;
+        if (outWakeSamples) {
+            int32_t yw = y >> 3; // Unclipped >>14 (+12 dB) clean PCM for microWakeWord
+            if (yw > 32767)  yw = 32767;
+            if (yw < -32768) yw = -32768;
+            outWakeSamples[i] = static_cast<int16_t>(yw);
+        }
         if (y > 32767)  y = 32767;
         if (y < -32768) y = -32768;
         int16_t s = static_cast<int16_t>(y);
@@ -582,30 +607,41 @@ static void calibrateNoiseFloor() {
     flushMicAfterPlayback();
     int16_t chunk[IO_CHUNK_SAMPLES];
     size_t count = 0;
-    uint64_t rmsSum = 0;
+    int32_t frameRms[30] = {};
     uint32_t frames = 0;
 
-    // Sample ~480 ms (30 frames x 16 ms) of ambient room sound
+    // Sample ~480 ms (30 frames x 16 ms) and take median so brief bumps don't skew floor
     for (int i = 0; i < 30; ++i) {
         int32_t rms = readAndFilterMicChunk(chunk, IO_CHUNK_SAMPLES, count);
-        if (count > 0) {
-            rmsSum += static_cast<uint64_t>(rms);
-            frames++;
+        if (count > 0 && frames < 30) {
+            frameRms[frames++] = rms;
         }
     }
-    int32_t ambientRms = (frames > 0) ? static_cast<int32_t>(rmsSum / frames) : 0;
-    if (ambientRms <= 0 || ambientRms > VAD_MAX_VALID_AMBIENT_RMS) {
-        // Disconnected or floating mic line safety fallback: disable auto-VAD so it never loops
+    for (uint32_t i = 1; i < frames; ++i) {
+        int32_t key = frameRms[i];
+        uint32_t j = i;
+        while (j > 0 && frameRms[j - 1] > key) {
+            frameRms[j] = frameRms[j - 1];
+            j--;
+        }
+        frameRms[j] = key;
+    }
+    int32_t ambientRms = (frames > 0) ? frameRms[frames / 2] : 0;
+    if (ambientRms <= 0) {
         g_autoVadEnabled = false;
         g_cfg.vad = false;
         g_vadThresholdRms = 1500;
-        Serial.printf("[VAD] Ambient RMS=%ld out of range (mic disconnected/floating) -> Auto-VAD disabled; use GPIO 1 PTT.\n",
-                      static_cast<long>(ambientRms));
+        Serial.println("[VAD] Ambient RMS=0 (mic disconnected) -> Auto-VAD disabled; use GPIO 1 PTT.");
         return;
+    }
+    if (ambientRms > VAD_MAX_VALID_AMBIENT_RMS) {
+        Serial.printf("[VAD] High ambient median RMS=%ld > %ld (clamping so wake word & VAD stay active)\n",
+                      static_cast<long>(ambientRms), static_cast<long>(VAD_MAX_VALID_AMBIENT_RMS));
+        ambientRms = VAD_MAX_VALID_AMBIENT_RMS;
     }
 
     g_vadThresholdRms = max<int32_t>(VAD_MIN_RMS_THRESHOLD, ambientRms * 3);
-    Serial.printf("[VAD] Calibrated ambient RMS=%ld -> Speech trigger threshold RMS=%ld\n",
+    Serial.printf("[VAD] Calibrated ambient median RMS=%ld -> Speech trigger threshold RMS=%ld\n",
                   static_cast<long>(ambientRms), static_cast<long>(g_vadThresholdRms));
 }
 
@@ -643,7 +679,7 @@ static size_t captureVadUtteranceFromPreroll() {
     g_prerollWriteIdx = 0;
     g_prerollFull = false;
 
-    // 2. Record until 900 ms of trailing silence or MAX_RECORD_SAMPLES (8 s)
+    // 2. Record until 600 ms of trailing silence or MAX_RECORD_SAMPLES (8 s)
     uint32_t lastVoiceMs = millis();
     uint32_t activeVoiceFrames = VAD_ONSET_FRAMES_REQUIRED;
     while (recorded < MAX_RECORD_SAMPLES) {
@@ -668,6 +704,7 @@ static size_t captureVadUtteranceFromPreroll() {
     return recorded;
 }
 
+#include "wake_word.h"
 #include "direct_mode.h"
 
 static void processGatewayTurn(size_t sampleCount) {
@@ -771,6 +808,8 @@ void setup() {
     pinMode(PIN_PTT_BTN, INPUT_PULLUP);
     configLoad();
     g_autoVadEnabled = g_cfg.vad;
+    g_robotAwake = !wakeGateActive();
+    g_awakeLastActivityMs = millis();
 
     g_recordPsramBuf  = static_cast<int16_t*>(ps_malloc(MAX_RECORD_SAMPLES * sizeof(int16_t)));
     g_prerollPsramBuf = static_cast<int16_t*>(ps_malloc(VAD_PREROLL_SAMPLES * sizeof(int16_t)));
@@ -787,12 +826,21 @@ void setup() {
     initAudioI2S();
     ensureWiFiAndClock();
     configServerBegin();
+    const bool wwReady = wakeWordInit();
+    if (wakeGateActive() && !wwReady) {
+        g_robotAwake = true;
+        Serial.println("[WAKE-OFFLINE] Wake word init failed -> staying awake");
+    }
     if (g_autoVadEnabled) {
         calibrateNoiseFloor();
+        wakeWordReset();
     }
     Serial.printf("[READY] Robot Online | Mode: %s (LLM: %s) | VAD: %s | Config API: http://%s/config\n",
                   g_cfg.mode.c_str(), g_cfg.llm.c_str(), g_autoVadEnabled ? "ON" : "OFF",
                   WiFi.localIP().toString().c_str());
+    if (!g_robotAwake) {
+        Serial.println("[WAKE-OFFLINE] Sleeping - say 'Hey Robo' offline (0 API calls)");
+    }
 }
 
 void loop() {
@@ -802,6 +850,7 @@ void loop() {
         g_autoVadEnabled = g_cfg.vad;
         if (g_autoVadEnabled) {
             calibrateNoiseFloor();
+            wakeWordReset();
         } else {
             flushMicAfterPlayback();
         }
@@ -809,6 +858,17 @@ void loop() {
     if (g_cfgSessionResetPending) {
         g_cfgSessionResetPending = false;
         directResetSession("config changed");
+    }
+    if (!wakeGateActive() || !g_wakeWordReady) {
+        if (!g_robotAwake) {
+            g_robotAwake = true;
+            g_awakeLastActivityMs = millis();
+        }
+    } else if (g_robotAwake && (millis() - g_awakeLastActivityMs) >= WAKE_WINDOW_IDLE_MS) {
+        g_robotAwake = false;
+        wakeWordReset();
+        directResetSession("2 min idle -> sleep");
+        Serial.println("[WAKE-OFFLINE] 2 min idle -> sleeping (say 'Hey Robo')");
     }
 
     // 1. Check GPIO 1 Button: Hold (>= 400 ms) = Push-to-Talk; Quick Tap (< 350 ms) = Toggle Hands-Free VAD
@@ -828,6 +888,7 @@ void loop() {
                 g_cfg.vad = g_autoVadEnabled;
                 if (g_autoVadEnabled) {
                     calibrateNoiseFloor();
+                    wakeWordReset();
                 } else {
                     flushMicAfterPlayback();
                 }
@@ -835,6 +896,9 @@ void loop() {
                 Serial.printf("[MODE] Hands-Free Always-Listening VAD toggled %s\n",
                               g_autoVadEnabled ? "ON" : "OFF (Push-to-Talk only)");
             } else if (samples >= MIN_VALID_SAMPLES) {
+                g_robotAwake = true;
+                g_awakeLastActivityMs = millis();
+                wakeWordReset();
                 processTalkTurn(samples);
             } else {
                 flushMicAfterPlayback();
@@ -844,33 +908,59 @@ void loop() {
         }
     }
 
-    // 2. Hands-Free Always-Listening Energy VAD with 250 ms Circular Pre-Roll
+    // 2. Hands-Free Always-Listening Audio Loop:
+    //    - Sleeping: 100%-offline TFLite-Micro "Hey Robo" detector (0 cloud calls)
+    //    - Awake:    Energy VAD with 250 ms Circular Pre-Roll -> Gemini chat
     if (g_autoVadEnabled) {
         int16_t chunk[IO_CHUNK_SAMPLES];
+        int16_t wakeChunk[IO_CHUNK_SAMPLES];
         size_t count = 0;
-        int32_t rms = readAndFilterMicChunk(chunk, IO_CHUNK_SAMPLES, count);
-        for (size_t i = 0; i < count; ++i) {
-            g_prerollPsramBuf[g_prerollWriteIdx++] = chunk[i];
-            if (g_prerollWriteIdx >= VAD_PREROLL_SAMPLES) {
-                g_prerollWriteIdx = 0;
-                g_prerollFull = true;
+        int32_t rms = readAndFilterMicChunk(chunk, IO_CHUNK_SAMPLES, count, wakeChunk);
+        if (!g_robotAwake && g_wakeWordReady) {
+            float avgProb = 0.0f;
+            float maxProb = 0.0f;
+            bool woken = wakeWordFeedPcm(wakeChunk, count, avgProb, maxProb);
+            static uint32_t s_lastCandLogMs = 0;
+            if (maxProb >= 0.25f && (millis() - s_lastCandLogMs) >= 400) {
+                s_lastCandLogMs = millis();
+                Serial.printf("[WAKE-OFFLINE] Hearing candidate (rms=%d, avg=%.2f, max=%.2f)\n",
+                              rms, avgProb, maxProb);
             }
-        }
-
-        if (rms >= g_vadThresholdRms) {
-            g_vadOnsetCount++;
-            if (g_vadOnsetCount >= VAD_ONSET_FRAMES_REQUIRED) {
-                g_vadOnsetCount = 0;
-                size_t vadSamples = captureVadUtteranceFromPreroll();
-                if (vadSamples >= MIN_VALID_SAMPLES) {
-                    processTalkTurn(vadSamples);
-                } else {
-                    flushMicAfterPlayback();
-                    g_robotState = STATE_IDLE;
-                }
+            if (woken) {
+                Serial.printf("[WAKE-OFFLINE] 'Hey Robo' detected! (avg=%.2f, max=%.2f) -> awake (2 min chat)\n",
+                              avgProb, maxProb);
+                g_robotAwake = true;
+                g_awakeLastActivityMs = millis();
+                directPlayLocalChime(false);
+                flushMicAfterPlayback();
+                wakeWordReset();
             }
         } else {
-            g_vadOnsetCount = 0;
+            for (size_t i = 0; i < count; ++i) {
+                g_prerollPsramBuf[g_prerollWriteIdx++] = chunk[i];
+                if (g_prerollWriteIdx >= VAD_PREROLL_SAMPLES) {
+                    g_prerollWriteIdx = 0;
+                    g_prerollFull = true;
+                }
+            }
+
+            if (rms >= g_vadThresholdRms) {
+                g_vadOnsetCount++;
+                if (g_vadOnsetCount >= VAD_ONSET_FRAMES_REQUIRED) {
+                    g_vadOnsetCount = 0;
+                    size_t vadSamples = captureVadUtteranceFromPreroll();
+                    if (vadSamples >= MIN_VALID_SAMPLES) {
+                        Serial.printf("[VAD] Captured %u ms utterance -> processing\n",
+                                      static_cast<unsigned>(vadSamples / (MIC_SAMPLE_RATE / 1000)));
+                        processTalkTurn(vadSamples);
+                    } else {
+                        flushMicAfterPlayback();
+                        g_robotState = STATE_IDLE;
+                    }
+                }
+            } else {
+                g_vadOnsetCount = 0;
+            }
         }
     } else {
         delay(10);

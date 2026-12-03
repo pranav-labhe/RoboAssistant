@@ -38,7 +38,9 @@ static const char* const DIRECT_CHAT_SYSTEM_PROMPT =
     "reply with [WAVE] for greetings/goodbyes, or [HAPPY], [SURPRISED], or [SAD] to match "
     "emotion. CRITICAL NOISE FILTER: If the audio contains ONLY silence, fan or room noise, "
     "coughing, tapping, unintelligible mumbling, or distant background TV or people clearly "
-    "not talking to you, reply ONLY with [SILENCE].";
+    "not talking to you, reply ONLY with [SILENCE]."
+    " If the user says bye, goodbye, good night, see you, or asks you to sleep or stop listening,"
+    " start your reply with [SLEEP] and say a short warm goodbye.";
 
 static uint8_t* g_directWavPsram  = nullptr;
 static uint8_t* g_directReqPsram  = nullptr;
@@ -263,7 +265,23 @@ static bool extractInteractionResponse(const PsramCaptureSink& sink, String& out
     return true;
 }
 
-static bool directInteractAudioGemini(size_t sampleCount, String& reply, String& outNewId, bool& outIsSilence) {
+static bool consumeTagCaseInsensitive(String& text, const char* upperTag) {
+    const size_t tagLen = strlen(upperTag);
+    bool found = false;
+    while (true) {
+        String upper = text;
+        upper.toUpperCase();
+        int idx = upper.indexOf(upperTag);
+        if (idx < 0) break;
+        found = true;
+        text = text.substring(0, idx) + " " + text.substring(idx + tagLen);
+        text.trim();
+    }
+    return found;
+}
+
+static bool directInteractAudioGemini(size_t sampleCount, String& reply, String& outNewId,
+                                      bool& outIsSilence) {
     reply = "";
     outNewId = "";
     outIsSilence = false;
@@ -280,6 +298,9 @@ static bool directInteractAudioGemini(size_t sampleCount, String& reply, String&
     writeWavHeader16kMono(g_directWavPsram, pcmBytes);
     memcpy(g_directWavPsram + DIRECT_WAV_HEADER_BYTES, g_recordPsramBuf, pcmBytes);
 
+    static const char* const kAwakePrompt =
+        "Listen to this audio. If it is only noise, silence, or background voices not talking to you, reply ONLY [SILENCE]. Otherwise reply naturally in conversation.";
+
     String prefix;
     prefix.reserve(1024);
     prefix += "{\"model\":\"";
@@ -293,7 +314,9 @@ static bool directInteractAudioGemini(size_t sampleCount, String& reply, String&
     prefix += ",\"system_instruction\":\"";
     prefix += DIRECT_CHAT_SYSTEM_PROMPT;
     prefix += "\",\"generation_config\":{\"thinking_level\":\"minimal\",\"temperature\":0.7,\"max_output_tokens\":200}";
-    prefix += ",\"input\":[{\"type\":\"text\",\"text\":\"Listen to this audio. If it is only noise, silence, or background voices not talking to you, reply ONLY [SILENCE]. Otherwise reply naturally in conversation.\"},{\"type\":\"audio\",\"mime_type\":\"audio/wav\",\"data\":\"";
+    prefix += ",\"input\":[{\"type\":\"text\",\"text\":\"";
+    prefix += kAwakePrompt;
+    prefix += "\"},{\"type\":\"audio\",\"mime_type\":\"audio/wav\",\"data\":\"";
 
     static const char kSuffix[] = "\"}]}";
     const size_t prefixLen = prefix.length();
@@ -423,6 +446,60 @@ static RobotExpression extractExpressionTag(String& reply, const char*& outTagLa
     return expr;
 }
 
+// Synthesizes a friendly 4-note R2-D2 / droid chime directly into g_directPcmPsram
+// (24 kHz 16-bit mono PCM) as a zero-quota fallback when cloud TTS returns HTTP 429/5xx.
+static void directSynthesizeLocalChime(bool isSleepChime, size_t& pcmBytes, uint32_t& sampleRate) {
+    sampleRate = TTS_DEFAULT_RATE;
+    const float freqsWake[4]  = {523.25f, 659.25f, 783.99f, 1046.50f}; // C5 -> E5 -> G5 -> C6 (cheerful ascending)
+    const float freqsSleep[4] = {783.99f, 659.25f, 523.25f,  392.00f}; // G5 -> E5 -> C5 -> G4 (sleepy descending)
+    const uint32_t durMs[4]   = {90, 90, 90, 170};
+    const float* freqs = isSleepChime ? freqsSleep : freqsWake;
+
+    int16_t* out = reinterpret_cast<int16_t*>(g_directPcmPsram);
+    size_t totalSamples = 0;
+    const size_t maxSamples = DIRECT_PCM_CAP / sizeof(int16_t);
+
+    for (int n = 0; n < 4; ++n) {
+        const size_t noteSamples = (sampleRate * durMs[n]) / 1000;
+        const size_t attackSamples = (sampleRate * 10) / 1000;
+        const size_t releaseSamples = (sampleRate * 25) / 1000;
+        const float f = freqs[n];
+        for (size_t i = 0; i < noteSamples && totalSamples < maxSamples; ++i) {
+            float env = 1.0f;
+            if (i < attackSamples) {
+                env = static_cast<float>(i) / static_cast<float>(attackSamples);
+            } else if (i + releaseSamples > noteSamples) {
+                env = static_cast<float>(noteSamples - i) / static_cast<float>(releaseSamples);
+            }
+            float t = static_cast<float>(i) / static_cast<float>(sampleRate);
+            float wave = 0.80f * sinf(2.0f * 3.14159265f * f * t)
+                       + 0.20f * sinf(2.0f * 3.14159265f * (f * 2.0f) * t);
+            out[totalSamples++] = static_cast<int16_t>(wave * env * 14000.0f);
+        }
+        // 20 ms gap between notes
+        const size_t gapSamples = (sampleRate * 20) / 1000;
+        for (size_t i = 0; i < gapSamples && totalSamples < maxSamples; ++i) {
+            out[totalSamples++] = 0;
+        }
+    }
+    pcmBytes = totalSamples * sizeof(int16_t);
+}
+
+static void directPlayLocalChime(bool isSleepChime) {
+    size_t pcmBytes = 0;
+    uint32_t sampleRate = TTS_DEFAULT_RATE;
+    directSynthesizeLocalChime(isSleepChime, pcmBytes, sampleRate);
+    ESP_ERROR_CHECK(i2s_set_clk(AMP_I2S_PORT, sampleRate, I2S_BITS_PER_SAMPLE_16BIT, I2S_CHANNEL_STEREO));
+    g_activeExpression = isSleepChime ? EXPR_NEUTRAL : EXPR_HAPPY;
+    RobotVoiceI2SSink speaker(g_prebufPsram, PREBUFFER_BYTES);
+    speaker.reset();
+    speaker.write(g_directPcmPsram, pcmBytes);
+    speaker.flushRemaining();
+    g_activeExpression = EXPR_NEUTRAL;
+    g_robotState = STATE_IDLE;
+    flushMicAfterPlayback();
+}
+
 // Locates the base64 audio inside the Gemini TTS JSON *in place* (no JSON DOM:
 // the payload is ~0.5 MB and would exhaust internal SRAM), then decodes it into PSRAM.
 static bool directSynthesize(const String& text, size_t& pcmBytes, uint32_t& sampleRate) {
@@ -498,6 +575,7 @@ static void processDirectTurn(size_t sampleCount) {
     uint32_t t2 = t0;
     String reply;
     String newInteractionId;
+    bool sleepTag = false;
     const bool useGeminiInteractions = (g_cfg.llm != "chit");
 
     if (useGeminiInteractions) {
@@ -508,12 +586,18 @@ static void processDirectTurn(size_t sampleCount) {
             return;
         }
         t2 = millis();
+        Serial.printf("[DIRECT] Gemini raw (%lu ms): %s\n",
+                      static_cast<unsigned long>(t2 - t0), reply.c_str());
         if (isSilence) {
             Serial.printf("[DIRECT] Ignored noise/background ([SILENCE]) in %lu ms -> idle\n",
                           static_cast<unsigned long>(t2 - t0));
             g_robotState = STATE_IDLE;
             flushMicAfterPlayback();
             return;
+        }
+        sleepTag = consumeTagCaseInsensitive(reply, "[SLEEP]");
+        if (reply.length() == 0) {
+            reply = sleepTag ? "Bye for now!" : "Hi!";
         }
     } else {
         String transcript;
@@ -543,7 +627,10 @@ static void processDirectTurn(size_t sampleCount) {
     const uint32_t tTts0 = millis();
     size_t pcmBytes = 0;
     uint32_t sampleRate = TTS_DEFAULT_RATE;
-    if (!directSynthesize(reply, pcmBytes, sampleRate)) { directShowError("TTS"); flushMicAfterPlayback(); return; }
+    if (!directSynthesize(reply, pcmBytes, sampleRate)) {
+        Serial.println("[DIRECT] Cloud TTS unavailable (HTTP 429/5xx) -> playing local robot chime fallback");
+        directSynthesizeLocalChime(sleepTag, pcmBytes, sampleRate);
+    }
     const uint32_t t3 = millis();
 
     // Commit stateful chain only after audio is ready to play (noise/errors never pollute history)
@@ -580,4 +667,13 @@ static void processDirectTurn(size_t sampleCount) {
     g_activeExpression = EXPR_NEUTRAL;
     g_robotState = STATE_IDLE;
     flushMicAfterPlayback();
+    if (useGeminiInteractions) {
+        g_awakeLastActivityMs = millis();
+        if (sleepTag) {
+            g_robotAwake = false;
+            wakeWordReset();
+            directResetSession("user said bye");
+            Serial.println("[WAKE-OFFLINE] Bye -> sleeping (say 'Hey Robo')");
+        }
+    }
 }
