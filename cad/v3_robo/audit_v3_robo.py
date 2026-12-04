@@ -165,6 +165,94 @@ def run_stage_a(cfg: dict, shells: dict[str, Part.Shape], hw: dict[str, Part.Sha
     if max_rot_ov > 1e-3:
         failures.append(f"A7 TRACK 360° COLLISION: {max_rot_ov:.2f} mm^3 at {worst_ang} deg")
 
+    # 8. Real Mechanical Pull-Out & Retention Lock Proof (+1.5 mm pull MUST engage solid undercut!)
+    def _pull_vol(child_sh: Part.Shape, parent_sh: Part.Shape, vec: tuple[float, float, float]) -> float:
+        cp = child_sh.copy()
+        cp.translate(App.Vector(*vec))
+        return cp.common(parent_sh).Volume
+
+    leg_sols = sorted(list(shells["V3_4a_Leg_Columns_LR"].Solids), key=lambda s: s.BoundBox.Center.x)
+    trk_sols = sorted(list(shells["V3_4b_Track_Pods_LR"].Solids), key=lambda s: s.BoundBox.Center.x)
+    ua_sols = sorted(list(shells["V3_5a_Upper_Arms_LR"].Solids), key=lambda s: s.BoundBox.Center.x)
+    fa_sols = sorted(list(shells["V3_5c_Forearms_LR"].Solids), key=lambda s: s.BoundBox.Center.x)
+
+    def _f_basis(side: float) -> tuple[App.Vector, App.Vector]:
+        if side < 0:
+            e_s = App.Vector(-60.5, -3.0, 99.0)
+            u = App.Vector(-0.42, -0.14, 0.896).normalize()
+            vr = App.Vector(0.0, -1.0, 0.0)
+            v = (vr - u * vr.dot(u)).normalize()
+            n = u.cross(v).normalize()
+            if n.x > 0:
+                n = n * (-1.0)
+            return e_s, n
+        e_s = App.Vector(+60.5, +4.0, 96.0)
+        u = App.Vector(-0.10, -0.78, -0.618).normalize()
+        vr = App.Vector(0.0, 0.0, -1.0)
+        v = (vr - u * vr.dot(u)).normalize()
+        n = u.cross(v).normalize()
+        if n.x < 0:
+            n = n * (-1.0)
+        return e_s, n
+
+    er_pt, nr_out = _f_basis(-1.0)
+    el_pt, nl_out = _f_basis(+1.0)
+
+    pull_tests = [
+        ("Head <-> Neck (+Z)",       shells["V3_1a_Head_Shell"],     neck,                      (0.0, 0.0, +1.5),  4.0),
+        ("Neck <-> Torso (+Z)",      neck,                          torso,                     (0.0, 0.0, +1.5),  4.0),
+        ("Legs <-> Torso (-Z)",      shells["V3_4a_Leg_Columns_LR"], torso,                    (0.0, 0.0, -1.5),  4.0),
+        ("Track R <-> Leg R (-X)",   trk_sols[0],                   leg_sols[0],               (-1.5, 0.0, 0.0),  2.0),
+        ("Track L <-> Leg L (+X)",   trk_sols[1],                   leg_sols[1],               (+1.5, 0.0, 0.0),  2.0),
+        ("UpperArm R <-> Torso (-X)",ua_sols[0],                    torso,                     (-1.5, 0.0, 0.0),  2.0),
+        ("UpperArm L <-> Torso (+X)",ua_sols[1],                    torso,                     (+1.5, 0.0, 0.0),  2.0),
+        ("Forearm R <-> UpperR (n)", fa_sols[0],                    ua_sols[0],                tuple(nr_out * 1.5), 1.5),
+        ("Forearm L <-> UpperL (n)", fa_sols[1],                    ua_sols[1],                tuple(nl_out * 1.5), 1.5),
+        ("Head Lid <-> Head (+Y)",   lid,                           shells["V3_1a_Head_Shell"],(0.0, +1.5, 0.0),  2.0),
+        ("Torso Hatch <-> Torso (+Y)",hatch,                        torso,                     (0.0, +1.5, 0.0),  2.0),
+    ]
+    for jname, csh, psh, pvec, min_v in pull_tests:
+        pvol = _pull_vol(csh, psh, pvec)
+        print(f"  [A8 LOCK]     {jname:26s} +1.5mm pull block = {pvol:6.2f} mm^3 (min {min_v:.1f})")
+        if pvol < min_v:
+            failures.append(f"A8 UNLOCKED JOINT: {jname} pull_block={pvol:.2f} mm^3 < {min_v:.1f}")
+
+    # Forearm Anti-Rotation D-Key Test (+15 deg twist about elbow peg axis must engage Upper_Arm key)
+    for lbl, fsh, ush, pt, ax in [("R", fa_sols[0], ua_sols[0], er_pt, nr_out), ("L", fa_sols[1], ua_sols[1], el_pt, nl_out)]:
+        rot_f = fsh.copy()
+        rot_f.rotate(pt, ax, 15.0)
+        kvol = rot_f.common(ush).Volume
+        print(f"  [A8 D-KEY]    Forearm {lbl} 15° twist anti-flop block = {kvol:6.2f} mm^3 (min 1.5)")
+        if kvol < 1.5:
+            failures.append(f"A8 MISSING ELBOW D-KEY: Forearm {lbl} twist_block={kvol:.2f} mm^3 < 1.5")
+
+    # Trim Tight Press-Fit Check (0.25 mm radial shift MUST hit Ø2.64 hole wall on all 5 trim parts!)
+    trim_checks = [
+        ("Visor Bezel Trim",      shells["V3_1d_Visor_Bezel"],          shells["V3_1a_Head_Shell"],    (0.0, 0.0, +0.25)),
+        ("Ear Caps Trim",         shells["V3_1e_Ear_Caps_LR"],          shells["V3_1a_Head_Shell"],    (0.0, 0.0, +0.25)),
+        ("Shoulder Caps Trim",    shells["V3_5b_Shoulder_Caps_LR"],     shells["V3_5a_Upper_Arms_LR"], (0.0, 0.0, +0.25)),
+        ("Track Plates Trim",     shells["V3_4c_Track_Side_Plates_LR"], shells["V3_4b_Track_Pods_LR"], (0.0, 0.0, +0.25)),
+        ("Track Wheel Rings Trim",shells["V3_4d_Track_Wheel_Rings_LR"], shells["V3_4c_Track_Side_Plates_LR"], (0.0, +0.25, 0.0)),
+    ]
+    for tname, tsh, psh, rvec in trim_checks:
+        rvol = _pull_vol(tsh, psh, rvec)
+        print(f"  [A8 PRESSFIT] {tname:24s} +0.25mm radial pin engage = {rvol:5.2f} mm^3 (min >0.1)")
+        if rvol <= 0.1:
+            failures.append(f"A8 LOOSE TRIM PIN: {tname} engage={rvol:.2f} mm^3")
+
+    # Combined Robot CoG Forward/Rear Tipping Stability Check (Track footprint Y = [-30.5, +30.5])
+    cog_num_y = 0.0
+    cog_den = 0.0
+    for sh in shells.values():
+        for sol in sh.Solids:
+            m_v = sol.Volume
+            cog_num_y += m_v * sol.CenterOfMass.y
+            cog_den += m_v
+    y_cog = cog_num_y / cog_den
+    print(f"  [A8 STABILITY] Shell CenterOfMass Y = {y_cog:+.2f} mm (safe Track ground wheelbase: [-30.5, +30.5] mm)")
+    if not (-16.0 <= y_cog <= 16.0):
+        failures.append(f"A8 TIPPING RISK: CoG Y={y_cog:.2f} mm outside [-16, +16] mm")
+
     return failures
 
 
@@ -252,26 +340,48 @@ def _analyze_stl_fdm(path: str) -> dict:
 
 
 def _pack_plates(items: list[dict], bed_size: float = 256.0, margin: float = 8.0, gap: float = 6.0) -> list[list[tuple[dict, float, float, float, float]]]:
-    """2D shelf packer on 256x256 Bambu Lab build plate (tests rotated/unrotated XY)."""
+    """2D multi-shelf First-Fit-Decreasing packer on 256x256 Bambu Lab build plate (tests 0/90 deg XY rotation)."""
     usable = bed_size - 2.0 * margin
     sorted_items = sorted(items, key=lambda d: max(d["dx"], d["dy"]), reverse=True)
-    plates = [[]]
-    cur_x, cur_y, row_h = margin, margin, 0.0
+    plates = []
     for it in sorted_items:
-        w, h = it["dx"], it["dy"]
-        if h > w and (h <= usable):
-            w, h = h, w  # rotate 90 deg in XY if shorter height packs tighter
-        if cur_x + w > bed_size - margin:
-            cur_x = margin
-            cur_y += row_h + gap
-            row_h = 0.0
-        if cur_y + h > bed_size - margin:
-            plates.append([])
-            cur_x, cur_y, row_h = margin, margin, 0.0
-        plates[-1].append((it, cur_x, cur_y, w, h))
-        cur_x += w + gap
-        row_h = max(row_h, h)
-    return plates
+        dx, dy = it["dx"], it["dy"]
+        cands = [(dx, dy), (dy, dx)] if abs(dx - dy) > 0.1 else [(dx, dy)]
+        cands = [(w, h) for w, h in cands if w <= usable + 1e-6 and h <= usable + 1e-6]
+        best = None
+        for pi, pl in enumerate(plates):
+            for si, sh in enumerate(pl["shelves"]):
+                y0, sh_h, cx = sh
+                for w, h in cands:
+                    if cx + w <= usable + 1e-6 and y0 + h <= usable + 1e-6:
+                        is_last = (si == len(pl["shelves"]) - 1)
+                        if h <= sh_h + 1e-6 or is_last:
+                            dh = max(0.0, h - sh_h)
+                            score = (pi, 0 if h <= sh_h else 1, dh, w)
+                            if best is None or score < best[0]:
+                                best = (score, pi, si, w, h)
+            ny0 = sum(s[1] + gap for s in pl["shelves"]) if pl["shelves"] else 0.0
+            for w, h in cands:
+                if ny0 + h <= usable + 1e-6 and w <= usable + 1e-6:
+                    score = (pi, 2, h, w)
+                    if best is None or score < best[0]:
+                        best = (score, pi, -1, w, h)
+        if best is not None:
+            _, pi, si, w, h = best
+            pl = plates[pi]
+            if si == -1:
+                y0 = sum(s[1] + gap for s in pl["shelves"]) if pl["shelves"] else 0.0
+                pl["shelves"].append([y0, h, w + gap])
+                pl["items"].append((it, margin, margin + y0, w, h))
+            else:
+                sh = pl["shelves"][si]
+                pl["items"].append((it, margin + sh[2], margin + sh[0], w, h))
+                sh[1] = max(sh[1], h)
+                sh[2] += w + gap
+        else:
+            w, h = min(cands, key=lambda c: c[1])
+            plates.append({"shelves": [[0.0, h, w + gap]], "items": [(it, margin, margin, w, h)]})
+    return [pl["items"] for pl in plates]
 
 
 def run_stage_b() -> list[str]:

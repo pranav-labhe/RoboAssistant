@@ -33,8 +33,15 @@ def _rotate_shape(sh: Part.Shape, axis: tuple[float, float, float], deg: float) 
 
 def _drop_z_zero(sh: Part.Shape) -> Part.Shape:
     cp = sh.copy()
-    bb = cp.BoundBox
-    cp.translate(App.Vector(-0.5 * (bb.XMin + bb.XMax), -0.5 * (bb.YMin + bb.YMax), -float(bb.ZMin)))
+    pts = cp.tessellate(0.08)[0]
+    if pts:
+        xs = [p.x for p in pts]
+        ys = [p.y for p in pts]
+        zs = [p.z for p in pts]
+        cp.translate(App.Vector(-0.5 * (min(xs) + max(xs)), -0.5 * (min(ys) + max(ys)), -float(min(zs))))
+    else:
+        bb = cp.BoundBox
+        cp.translate(App.Vector(-0.5 * (bb.XMin + bb.XMax), -0.5 * (bb.YMin + bb.YMax), -float(bb.ZMin)))
     return cp
 
 
@@ -53,8 +60,8 @@ def orient_for_flat_bed(name: str, shape: Part.Shape) -> Part.Shape:
         return _drop_z_zero(_rotate_shape(shape, (1, 0, 0), 180.0))
 
     if name == "V3_2_Neck_Collar":
-        # Bottom flange sits flat on bed upright
-        return _drop_z_zero(shape)
+        # Lay front-face (-Y) DOWN on Z=0 so all 4 snap-cantilever arms lie flat in XY_bed (3x stronger & 0 overhangs!)
+        return _drop_z_zero(_rotate_shape(shape, (1, 0, 0), +90.0))
 
     if name == "V3_4a_Leg_Columns_LR":
         solids = sorted(list(shape.Solids), key=lambda s: s.BoundBox.Center.x)
@@ -90,7 +97,7 @@ def orient_for_flat_bed(name: str, shape: Part.Shape) -> Part.Shape:
                 if n.x > 0:
                     n = n * (-1.0)
                 return n
-            u = App.Vector(-0.10, -0.72, -0.687).normalize()
+            u = App.Vector(-0.10, -0.78, -0.618).normalize()
             vr = App.Vector(0.0, 0.0, -1.0)
             v = (vr - u * vr.dot(u)).normalize()
             n = u.cross(v).normalize()
@@ -234,9 +241,10 @@ def export_all() -> None:
             f"bed=({bb.XLength:5.1f}x{bb.YLength:5.1f}x{bb.ZLength:4.1f} mm)"
         )
 
+    n_parts = len(shells_grp.Group)
     App.closeDocument(doc.Name)
     print("-" * 100)
-    print(f"  TOTAL {len(shells_grp.Group)} PARTS: solid vol={tot_vol:.1f} cm^3 | 2-wall/15%={tot_w2:.1f} g | 3-wall/15%={tot_w3:.1f} g | total >45° overhang={tot_ovh:.1f} mm^2")
+    print(f"  TOTAL {n_parts} PARTS: solid vol={tot_vol:.1f} cm^3 | 2-wall/15%={tot_w2:.1f} g | 3-wall/15%={tot_w3:.1f} g | total >45° overhang={tot_ovh:.1f} mm^2")
     print(f"  Exported to: {STL_DIR}")
 
 
