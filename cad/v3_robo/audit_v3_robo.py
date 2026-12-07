@@ -138,12 +138,13 @@ def run_stage_a(cfg: dict, shells: dict[str, Part.Shape], hw: dict[str, Part.Sha
     if iso_vol < 100.0:
         failures.append(f"A5 WEAK 3V3/GND DIVIDER: {iso_vol:.1f} mm^3 < 100 mm^3")
 
-    # 6. Neck Open-Back U-Channel Cross-Section Probe (18 x 15 mm unobstructed channel!)
+    # 6. Neck Open-Back U-Channel Cross-Section Probe (15.2 x 15 mm unobstructed channel!)
     neck = shells["V3_2_Neck_Collar"]
     nk = cfg["neck"]
-    neck_ch_probe = Part.makeBox(17.6, 15.0, float(nk["height"]) + 1.5, App.Vector(-8.8, -4.0, float(nk["z_min"]) - 0.5))
+    nk_uw = float(nk["rear_uchannel_w"]) - 0.4
+    neck_ch_probe = Part.makeBox(nk_uw, 15.0, float(nk["height"]) + 1.5, App.Vector(-0.5 * nk_uw, -4.0, float(nk["z_min"]) - 0.5))
     ov_nk = neck_ch_probe.common(neck).Volume
-    print(f"  [A6 NECK UCH] 17.6 x 15.0 mm open-back wire channel collision = {ov_nk:.3f} mm^3")
+    print(f"  [A6 NECK UCH] {nk_uw:.1f} x 15.0 mm open-back wire channel collision = {ov_nk:.3f} mm^3")
     if ov_nk > 1e-3:
         failures.append(f"A6 NECK CHANNEL NARROW: collision={ov_nk:.2f} mm^3")
 
@@ -272,6 +273,7 @@ def _analyze_stl_fdm(path: str) -> dict:
     bed_area = 0.0
     ovh_45 = 0.0
     ovh_60 = 0.0
+    bot_cham = 0.0
     vol6 = 0.0
     c45 = math.cos(math.radians(45.0))
     c60 = math.cos(math.radians(30.0))  # 60° from vertical = 30° from horizontal -> cos(30)=0.866?
@@ -305,6 +307,8 @@ def _analyze_stl_fdm(path: str) -> dict:
             ovh_45 += area
             if nz < nz_60:
                 ovh_60 += area
+        if 0.05 < zmean < 1.8 and -0.95 < nz < -0.15:
+            bot_cham += area
         vol6 += x0 * (y1 * z2 - z1 * y2) - y0 * (x1 * z2 - z1 * x2) + z0 * (x1 * y2 - y1 * x2)
 
     vol_cm3 = abs(vol6) / 6000.0
@@ -335,8 +339,85 @@ def _analyze_stl_fdm(path: str) -> dict:
         "bed_mm2": bed_area,
         "ovh45_mm2": ovh_45,
         "ovh60_mm2": ovh_60,
+        "bot_cham_mm2": bot_cham,
         "grams_2w": grams_2w,
     }
+
+
+def _scan_stl_slender_islands(path: str, res: float = 0.35) -> list[str]:
+    """Slice STL at 15..90% height to catch unprintable <1.15mm slivers and >9.5:1 slender freestanding walls."""
+    import numpy as np
+    with open(path, "rb") as fp:
+        fp.read(80)
+        n = struct.unpack("<I", fp.read(4))[0]
+        v = np.frombuffer(fp.read(n * 50), dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))["v"]
+    h_tot = float(v[:, :, 2].max())
+    z0, z1, z2 = v[:, 0, 2], v[:, 1, 2], v[:, 2, 2]
+    mn_z = np.minimum(np.minimum(z0, z1), z2)
+    mx_z = np.maximum(np.maximum(z0, z1), z2)
+    flags = []
+    for frac in (0.15, 0.30, 0.45, 0.60, 0.75, 0.90):
+        zc = h_tot * frac
+        if zc < 4.0:
+            continue
+        vt = v[(mn_z < zc) & (mx_z > zc)]
+        if len(vt) == 0:
+            continue
+        segs = []
+        for tri in vt:
+            pts = []
+            for ia, ib in ((0, 1), (1, 2), (2, 0)):
+                za, zb = tri[ia, 2], tri[ib, 2]
+                if (za < zc and zb > zc) or (zb < zc and za > zc):
+                    t = (zc - za) / (zb - za)
+                    pts.append(tri[ia, :2] + t * (tri[ib, :2] - tri[ia, :2]))
+            if len(pts) == 2:
+                segs.append((pts[0], pts[1]))
+        if not segs:
+            continue
+        segs = np.array(segs)
+        x0, y0 = segs[:, :, 0].min() - 1.0, segs[:, :, 1].min() - 1.0
+        x1, y1 = segs[:, :, 0].max() + 1.0, segs[:, :, 1].max() + 1.0
+        gw = int(math.ceil((x1 - x0) / res)) + 2
+        gh = int(math.ceil((y1 - y0) / res)) + 2
+        grid = np.zeros((gh, gw), dtype=np.uint8)
+        for p, q in segs:
+            dist = float(math.hypot(q[0] - p[0], q[1] - p[1]))
+            ts = np.linspace(0.0, 1.0, max(2, int(math.ceil(dist / (res * 0.5)))))
+            xs = np.clip(((p[0] + ts * (q[0] - p[0]) - x0) / res).astype(int), 0, gw - 1)
+            ys = np.clip(((p[1] + ts * (q[1] - p[1]) - y0) / res).astype(int), 0, gh - 1)
+            grid[ys, xs] = 1
+        vis = np.zeros_like(grid)
+        ys_all, xs_all = np.where(grid == 1)
+        for ys, xs in zip(ys_all, xs_all):
+            if vis[ys, xs]:
+                continue
+            stack = [(ys, xs)]
+            vis[ys, xs] = 1
+            pts_c = []
+            while stack:
+                cy, cx = stack.pop()
+                pts_c.append((cx, cy))
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        ny, nx = cy + dy, cx + dx
+                        if 0 <= ny < gh and 0 <= nx < gw and grid[ny, nx] and not vis[ny, nx]:
+                            vis[ny, nx] = 1
+                            stack.append((ny, nx))
+            arr = np.array(pts_c) * res
+            if len(arr) >= 4:
+                ctr = arr - arr.mean(axis=0)
+                _, _, vh = np.linalg.svd(ctr, full_matrices=False)
+                proj = ctr @ vh.T
+                maj = float(proj[:, 0].max() - proj[:, 0].min())
+                mnr = float(proj[:, 1].max() - proj[:, 1].min())
+            else:
+                maj = float(max(arr[:, 0].max() - arr[:, 0].min(), arr[:, 1].max() - arr[:, 1].min()))
+                mnr = float(min(arr[:, 0].max() - arr[:, 0].min(), arr[:, 1].max() - arr[:, 1].min()))
+            ar = zc / max(mnr, 0.3)
+            if (mnr < 1.15) or (mnr < 3.4 and maj < 18.0 and ar > 9.5):
+                flags.append(f"z={zc:.1f}mm {mnr:.1f}x{maj:.1f}mm (AR {ar:.0f}:1) @(x={arr[:,0].mean()+x0:.0f},y={arr[:,1].mean()+y0:.0f})")
+    return flags
 
 
 def _pack_plates(items: list[dict], bed_size: float = 256.0, margin: float = 8.0, gap: float = 6.0) -> list[list[tuple[dict, float, float, float, float]]]:
@@ -420,10 +501,17 @@ def run_stage_b() -> list[str]:
         if st["ovh45_mm2"] > 220.0:
             failures.append(f"B3 HIGH >45° OVERHANG: {st['name']} ovh45={st['ovh45_mm2']:.1f} mm^2 > 220 mm^2")
 
+        # B6: Shop-floor DFM gates (flat cosmetic trim bezels + tall freestanding thin ribs/slivers)
+        if any(k in st["name"] for k in ("Visor_Bezel", "Ear_Caps", "Side_Plates", "Wheel_Rings", "Shoulder_Caps")) and st["bot_cham_mm2"] > 5.0:
+            failures.append(f"B6 BED CHAMFER: {st['name']} bot_cham={st['bot_cham_mm2']:.1f} mm^2 > 5.0 mm^2")
+        slender_hits = _scan_stl_slender_islands(p)
+        if slender_hits:
+            failures.append(f"B6 SLENDER/THIN RIB: {st['name']} -> {slender_hits[0]}")
+
         print(
             f"  [B-PRINT] {st['name']:28s} | solid={st['is_solid']} zero={st['zero_cnt']} | "
             f"bed={st['bed_mm2']:6.0f}mm2 | ovh>45={st['ovh45_mm2']:5.1f} >60={st['ovh60_mm2']:4.1f}mm2 | "
-            f"w={st['grams_2w']:5.1f}g"
+            f"bcham={st['bot_cham_mm2']:4.1f} sln={len(slender_hits)} | w={st['grams_2w']:5.1f}g"
         )
 
     plates = _pack_plates(stats)

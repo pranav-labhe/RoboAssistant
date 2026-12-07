@@ -568,13 +568,13 @@ def build_head_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape, P
     head_outer = make_chamfered_box_y(0.0, 0.0, hd["zc"], hd["w"], hd["d"], hd["h"], hd["r"], hd["cham"], cham_back)
 
     # Inner Head Cavity matching curved back cleanly (opens at +Y to 84.8 x 52.8 mm with 0 overhangs!)
-    cav_w = hd["w"] - 3.6  # 92.4
-    cav_h = hd["h"] - 3.6  # 60.4
-    cav_r = max(4.0, hd["r"] - 1.8)  # 18.2
+    cav_w = hd["w"] - 3.0  # 93.0 (1.5 mm side walls)
+    cav_h = hd["h"] - 3.6  # 60.4 (keeps top_catch_l/r Head_Lid lock = 2.35 mm^3)
+    cav_r = max(4.0, hd["r"] - 1.8)
     cav_y0 = hd["y0"] + hd["front_t"]
     head_cav = make_chamfered_box_y(0.0, 0.5 * (cav_y0 + hd["y1"]), hd["zc"], cav_w, hd["y1"] - cav_y0, cav_h, cav_r, max(2.0, hd["cham"] - 2.4), cham_back)
-    # Trim rear step clean past hd["y1"] so cavity exits crisp at Y=+25.0
-    rear_exit_w = cav_w - 2.0 * cham_back
+    # Trim rear step clean past hd["y1"] so cavity exits crisp at Y=+25.0 (unchanged lid seat)
+    rear_exit_w = (hd["w"] - 3.6) - 2.0 * cham_back
     rear_exit_h = cav_h - 2.0 * cham_back
     rear_exit_r = max(4.0, cav_r - cham_back)
     head_rear_exit = make_round_prism_y(0.0, hd["y1"] + 2.0, hd["zc"], rear_exit_w, 6.0, rear_exit_h, rear_exit_r)
@@ -653,13 +653,13 @@ def build_head_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape, P
     disp_bot_l = make_box_c(-9.0, 0.5 * (cradle_y0 + disp_rail_y1), d["pcb_cz"] - d["h"] * 0.5 - slip * 0.5 - 1.0, 8.0, disp_rail_y1 - cradle_y0, 2.0)
     disp_bot_r = make_box_c(+9.0, 0.5 * (cradle_y0 + disp_rail_y1), d["pcb_cz"] - d["h"] * 0.5 - slip * 0.5 - 1.0, 8.0, disp_rail_y1 - cradle_y0, 2.0)
 
-    # Top 6x6 Tactile Switch Horizontal Shelf (anchored directly into front wall Y=cradle_y0!)
+    # Top 6x6 Tactile Switch Horizontal Shelf (stout 3.0 mm walls clearing Top_Button_Cap!)
     sw_shelf_y0 = cradle_y0
     sw_shelf_y1 = s["cy"] + 3.8
     sw_top_lim = hd["z1"] - 5.2
     sw_shelf = make_box_c(0.0, 0.5 * (sw_shelf_y0 + sw_shelf_y1), s["bot_z"] - 1.2, 5.2, sw_shelf_y1 - sw_shelf_y0, 2.0)
-    sw_side_l = make_box_c(-5.6, 0.5 * (sw_shelf_y0 + sw_shelf_y1), 0.5 * (s["bot_z"] - 2.2 + sw_top_lim), 1.8, sw_shelf_y1 - sw_shelf_y0, sw_top_lim - (s["bot_z"] - 2.2))
-    sw_side_r = make_box_c(+5.6, 0.5 * (sw_shelf_y0 + sw_shelf_y1), 0.5 * (s["bot_z"] - 2.2 + sw_top_lim), 1.8, sw_shelf_y1 - sw_shelf_y0, sw_top_lim - (s["bot_z"] - 2.2))
+    sw_side_l = make_box_c(-6.2, 0.5 * (sw_shelf_y0 + sw_shelf_y1), 0.5 * (s["bot_z"] - 2.2 + sw_top_lim), 3.0, sw_shelf_y1 - sw_shelf_y0, sw_top_lim - (s["bot_z"] - 2.2))
+    sw_side_r = make_box_c(+6.2, 0.5 * (sw_shelf_y0 + sw_shelf_y1), 0.5 * (s["bot_z"] - 2.2 + sw_top_lim), 3.0, sw_shelf_y1 - sw_shelf_y0, sw_top_lim - (s["bot_z"] - 2.2))
     sw_bridge_l = make_box_c(-3.6, 0.5 * (sw_shelf_y0 + sw_shelf_y0 + 5.2), s["bot_z"] - 1.2, 2.2, 5.2, 2.0)
     sw_bridge_r = make_box_c(+3.6, 0.5 * (sw_shelf_y0 + sw_shelf_y0 + 5.2), s["bot_z"] - 1.2, 2.2, 5.2, 2.0)
 
@@ -675,6 +675,7 @@ def build_head_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape, P
     wire_post_r = make_round_prism_y(+11.0, 0.5 * (cradle_y0 + cav_y0 + 10.0), 149.2, 2.4, (cav_y0 + 10.0) - cradle_y0, 4.2, 1.0)
     head_neck_catch_l = make_box_c(-14.2, 0.5 * (cradle_y0 + (-2.0)), hd["z0"] + 1.7, 3.4, (-2.0) - cradle_y0, 1.6)
     head_neck_catch_r = make_box_c(+14.2, 0.5 * (cradle_y0 + (-2.0)), hd["z0"] + 1.7, 3.4, (-2.0) - cradle_y0, 1.6)
+    head_neck_pad = make_box_c(0.0, 0.5 * (cradle_y0 + 2.5), hd["z0"] + 2.95, 20.4, 2.5 - cradle_y0, 3.5)
 
     head_shell = fuse_all([
         head_shell,
@@ -682,10 +683,10 @@ def build_head_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape, P
         sw_shelf, sw_side_l, sw_side_r, sw_bridge_l, sw_bridge_r,
         mic_top, mic_bot,
         wire_post_l, wire_post_r,
-        head_neck_catch_l, head_neck_catch_r,
+        head_neck_catch_l, head_neck_catch_r, head_neck_pad,
     ])
     head_shell = head_shell.common(make_chamfered_box_y(0.0, 0.0, hd["zc"], hd["w"] - 0.1, hd["d"], hd["h"], hd["r"], hd["cham"], cham_back))
-    head_shell = cut_all(head_shell, [btn_bore, neck_key_cut] + neck_clip_slots + mic_holes + ear_pin_holes)
+    head_shell = cut_all(head_shell, [btn_bore, neck_in_cut, neck_key_cut] + neck_clip_slots + mic_holes + ear_pin_holes)
 
     # 2. Clean Flat-Printing Head Back Lid (11.5 mm low-strain XY flex latches at X=±18.5!)
     lid_plate = make_chamfered_box_y(0.0, 0.5 * (lid_y0 + hd["y1"]), lid_zc, lid_w, hd["y1"] - lid_y0, lid_h, lid_r, 0.0, 0.3)
@@ -708,8 +709,8 @@ def build_head_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape, P
     cap_plunger = make_cyl_z(0.0, s["cy"], s["act_top_z"] + 1.3, 2.4, 2.4)
     top_button_cap = fuse_all([cap_top, cap_stem, cap_cone, cap_plunger])
 
-    # 4. Separate Flat-Printing Black Pill Visor Bezel (0.12 mm press-fit pins Ø2.40 in Ø2.64!)
-    bez_body = make_chamfered_box_y(0.0, hd["y0"] - 0.6, d["win_cz"], hd["visor_w"], 1.2, hd["visor_h"], hd["visor_r"], 0.6, 0.0)
+    # 4. Separate Flat-Printing Black Pill Visor Bezel (0.0 mm bed chamfer -> clean matte PEI face, pins point straight UP!)
+    bez_body = make_chamfered_box_y(0.0, hd["y0"] - 0.6, d["win_cz"], hd["visor_w"], 1.2, hd["visor_h"], hd["visor_r"], 0.0, 0.0)
     bez_win = make_round_prism_y(0.0, hd["y0"] - 0.6, d["win_cz"], d["win_w"], 4.0, d["win_h"], 1.5)
     bez_pin_l = make_cyl_y(-21.0, hd["y0"] + 0.9, d["win_cz"], 1.20, 1.8)
     bez_pin_r = make_cyl_y(+21.0, hd["y0"] + 0.9, d["win_cz"], 1.20, 1.8)
@@ -745,12 +746,7 @@ def build_head_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape, P
                 Part.makeLine(pts_e[4], pts_e[5]), Part.Arc(pts_e[5], arcs_e[2], pts_e[6]).toShape(),
                 Part.makeLine(pts_e[6], pts_e[7]), Part.Arc(pts_e[7], arcs_e[3], pts_e[0]).toShape(),
             ])
-        ep_outer = side * (hd["w"] * 0.5 + hd["ear_prot"])
-        ear_body = Part.makeLoft([
-            _ewire(ex0, hd["ear_d"], hd["ear_h"], 5.5),
-            _ewire(ex0 + side * (hd["ear_prot"] - 1.5), hd["ear_d"], hd["ear_h"], 5.5),
-            _ewire(ep_outer, hd["ear_d"] - 2.2, hd["ear_h"] - 2.2, 4.4),
-        ], True, True)
+        ear_body = Part.Face(_ewire(ex0, hd["ear_d"], hd["ear_h"], 5.5)).extrude(App.Vector(side * (hd["ear_prot"] - 0.6), 0.0, 0.0))
         epin_1 = make_cyl_x(ex0 - side * 1.1, m["cy"], m["cz"] - 8.2, 1.20, 2.2)
         epin_2 = make_cyl_x(ex0 - side * 1.1, m["cy"], m["cz"] + 8.2, 1.20, 2.2)
         ear_cuts = [make_cyl_x(ex_mid, m["cy"], m["cz"], hd["ear_hole_r"], hd["ear_prot"] + 4.0)]
@@ -923,19 +919,19 @@ def build_torso_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape]:
 
     # Inner Torso Cavity matching curved rear cleanly (0 overhangs, full hand-assembly rear bay!)
     cav_y0 = tr["y0"] + tr["front_t"]  # -34.0
-    wb_cav = tr["wb"] - 3.6  # 84.4
-    wt_cav = tr["wt"] - 3.6  # 70.4
+    wb_cav = tr["wb"] - 3.1  # 84.9 (1.55 mm side wall)
+    wt_cav = tr["wt"] - 3.1  # 70.9 (1.55 mm side wall)
     z0_cav = tr["z0"] + 1.6  # 47.6
     z1_cav = tr["z1"] - 1.8  # 136.2
-    r_cav = max(4.0, tr["r"] - 1.8)  # 15.2
+    r_cav = max(4.0, tr["r"] - 1.6)
     cham_cav_back = 2.2
     torso_cav = make_chamfered_trapezoid_y(cav_y0, tr["y1"], wb_cav, wt_cav, z0_cav, z1_cav, r_cav, 1.6, cham_cav_back)
 
-    rear_wb = wb_cav - 2.0 * cham_cav_back
-    rear_wt = wt_cav - 2.0 * cham_cav_back
+    rear_wb = (tr["wb"] - 3.6) - 2.0 * cham_cav_back
+    rear_wt = (tr["wt"] - 3.6) - 2.0 * cham_cav_back
     rear_z0 = z0_cav + cham_cav_back        # 49.8 < 50.6 Speaker flange ZMin
     rear_z1 = z1_cav - cham_cav_back        # 134.0 > 131.0 ESP32 ZMax
-    rear_r = max(4.0, r_cav - cham_cav_back)
+    rear_r = max(4.0, (tr["r"] - 1.8) - cham_cav_back)
     torso_rear_exit = make_chamfered_trapezoid_y(tr["y1"] - 0.5, tr["y1"] + 6.0, rear_wb, rear_wt, rear_z0, rear_z1, rear_r, 0.0, 0.0)
     torso_cav = torso_cav.fuse(torso_rear_exit)
 
@@ -1013,39 +1009,42 @@ def build_torso_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape]:
     for sz_sign in (-1.0, 1.0):
         internals.append(make_box_c(0.0, 0.5 * (cradle_y0 + (-28.8)), k["cz"] + sz_sign * (fh_in * 0.5 + 0.6), fw_in + 2.4, (-28.8) - cradle_y0, 1.2))
 
-    # 2. Upper Horizontal ESP32-S3 Slide-In Rails (anchored right into flat front wall!)
+    # 2. Upper Horizontal ESP32-S3 Slide-In Rails (1.8 mm thickened + anchored full-height into side walls!)
     e = dd["esp"]
     esp_rx = e["w"] * 0.5 + slip * 0.5 + 1.15
-    esp_pcb_zc = e["z_top"] - 1.0  # 125.0
+    esp_pcb_zc = e["z_top"] - 1.0  # 130.0
     esp_y_start = cradle_y0
-    esp_y_end = e["y_back"] - 4.0  # +30.2
+    esp_y_end = -4.0  # 30 mm stout front+wall-anchored slide rails; rear held by Hatch esp_brace_l/r
     esp_len = esp_y_end - esp_y_start
     esp_yc = 0.5 * (esp_y_start + esp_y_end)
     for side in (-1.0, 1.0):
-        internals.append(make_box_c(side * esp_rx, esp_yc, esp_pcb_zc, 1.05, esp_len, 6.0))
+        internals.append(make_box_c(side * (esp_rx + 0.55), esp_yc, esp_pcb_zc, 1.8, esp_len, 6.0))
         internals.append(make_box_c(side * (esp_rx - 1.0), esp_yc, esp_pcb_zc - 1.9, 1.05, esp_len, 1.05))
         internals.append(make_box_c(side * (esp_rx - 1.0), esp_yc, esp_pcb_zc + 1.9, 1.05, esp_len, 1.05))
+        # Slim horizontal gusset web anchoring each ESP32 rail straight into curved Torso outer side wall
+        internals.append(make_box_c(side * 26.8, esp_yc, esp_pcb_zc, 23.4, esp_len, 1.2))
     internals.append(make_box_c(0.0, 0.5 * (cradle_y0 + (-28.6)), esp_pcb_zc, 10.0, (-28.6) - cradle_y0, 2.2))
 
-    # 3. Front-Stop Retention Pillars for Hatch-Mounted Hubs & Amp (placed at X=±28.5 outside Speaker ±26.9!)
+    # 3. Side-Wall Buttress Stops for Hatch-Mounted Hubs & Amp (anchored into outer X walls -> 0 freestanding sticks!)
     hb = dd["hub"]
     a = dd["amp"]
     hub_front_lim = hb["cy"] - hb["d"] * 0.5 - 1.0  # +13.75
     amp_front_lim = a["cy"] - a["d"] * 0.5 - 1.0    # +1.9
     for z_hub in (hb["z3"], hb["zg"]):
-        internals.append(make_box_c(+28.5, 0.5 * (cradle_y0 + hub_front_lim), z_hub, 2.0, hub_front_lim - cradle_y0, 5.0))
-    internals.append(make_box_c(-28.5, 0.5 * (cradle_y0 + amp_front_lim), a["cz"], 2.0, amp_front_lim - cradle_y0, 5.0))
+        internals.append(make_box_c(+35.0, 0.5 * (cradle_y0 + hub_front_lim), z_hub, 15.0, hub_front_lim - cradle_y0, 1.8))
+    internals.append(make_box_c(-35.0, 0.5 * (cradle_y0 + amp_front_lim), a["cz"], 15.0, amp_front_lim - cradle_y0, 1.8))
 
-    # 4. Arm Socket Bosses (fused into outer wall X=±36.5!) + Wire Hooks & Coupler Rail (outside Speaker ±26.4!)
+    # 4. Arm Socket Bosses + Stout Front Wire Cleats & Side-Anchored Coupler Buttress
     for side in (-1.0, 1.0):
         arm_boss = make_box_c(side * 34.4, 0.5 * (cav_y0 + 7.5), tr["arm_z"], 5.8, 7.5 - cav_y0, 12.2)
         internals.append(arm_boss)
-    wire_hook_1 = make_box_c(-18.0, 0.5 * (cradle_y0 + 2.0), 107.0, 2.2, 2.0 - cradle_y0, 3.0)
-    wire_hook_2 = make_box_c(+18.0, 0.5 * (cradle_y0 + 2.0), 107.0, 2.2, 2.0 - cradle_y0, 3.0)
-    coupler_rail = make_box_c(-28.6, 0.5 * (cradle_y0 + 4.0), 56.5, 3.0, 4.0 - cradle_y0, 3.0)
+    wire_hook_1 = make_box_c(-18.0, cradle_y0 + 5.0, 107.0, 3.2, 10.0, 4.0)
+    wire_hook_2 = make_box_c(+18.0, cradle_y0 + 5.0, 107.0, 3.2, 10.0, 4.0)
+    coupler_rail = make_box_c(-35.0, 0.5 * (cradle_y0 + 4.0), 56.5, 16.0, 4.0 - cradle_y0, 1.8)
     torso_neck_catch_l = make_box_c(-14.2, 0.5 * (cradle_y0 + (-2.0)), tr["z1"] - 1.7, 3.4, (-2.0) - cradle_y0, 1.6)
     torso_neck_catch_r = make_box_c(+14.2, 0.5 * (cradle_y0 + (-2.0)), tr["z1"] - 1.7, 3.4, (-2.0) - cradle_y0, 1.6)
-    internals.extend([wire_hook_1, wire_hook_2, coupler_rail, torso_neck_catch_l, torso_neck_catch_r])
+    torso_neck_pad = make_box_c(0.0, 0.5 * (cradle_y0 + 2.5), tr["z1"] - 2.95, 20.4, 2.5 - cradle_y0, 3.5)
+    internals.extend([wire_hook_1, wire_hook_2, coupler_rail, torso_neck_catch_l, torso_neck_catch_r, torso_neck_pad])
 
     torso_with_ribs = fuse_all([torso_shell] + internals)
     outer_clip = make_chamfered_trapezoid_y(tr["y0"], tr["y1"], tr["wb"] - 0.1, tr["wt"] - 0.1, tr["z0"], tr["z1"], tr["r"], cham_front_out, cham_back)
@@ -1075,41 +1074,41 @@ def build_torso_assembly(dd: dict) -> tuple[Part.Shape, Part.Shape]:
     hatch_internals = []
     hatch_fuse_y = ht_y0_plate + 0.8  # fuses 0.8 mm into hatch plate (+35.4)
 
-    # Hatch-Mounted Isolated 3V3 & GND 6-Pin Hub Cradles (+X = +10.4 .. +28.5)
+    # Hatch-Mounted Isolated 3V3 & GND 6-Pin Hub Cradles (1.4 mm stout walls at +X)
     hub_in_w = hb["w"] + slip  # 18.1
     hub_in_h = hb["l"] + slip  # 25.3
-    hub_rail_y0 = hb["cy"] - 2.0  # +22.0 (side walls stop cleanly at +22.0 -> 0 overhangs!)
-    hub_in_x = hb["cx"] - hub_in_w * 0.5 - 0.65
-    hub_out_x = hb["cx"] + hub_in_w * 0.5 + 0.65
+    hub_rail_y0 = hb["cy"]       # +24.0 (stout 11.4 mm cradle walls, 0 overhangs!)
+    hub_in_x = hb["cx"] - hub_in_w * 0.5 - 0.80
+    hub_out_x = hb["cx"] + hub_in_w * 0.5 + 0.80
     for z_hub in (hb["z3"], hb["zg"]):
-        zb_w = z_hub - hub_in_h * 0.5 - 0.8
-        zt_w = z_hub + hub_in_h * 0.5 + 0.8
-        hatch_internals.append(make_box_c(hub_in_x, 0.5 * (hub_rail_y0 + hatch_fuse_y), z_hub, 1.1, hatch_fuse_y - hub_rail_y0, hub_in_h + 2.4))
-        hatch_internals.append(make_box_c(hub_out_x, 0.5 * (hub_rail_y0 + hatch_fuse_y), z_hub, 1.1, hatch_fuse_y - hub_rail_y0, hub_in_h + 2.4))
-        hatch_internals.append(make_box_c(hb["cx"], 0.5 * (hub_rail_y0 + hatch_fuse_y), zb_w, hub_in_w + 2.4, hatch_fuse_y - hub_rail_y0, 1.1))
-        hatch_internals.append(make_box_c(hb["cx"], 0.5 * (hub_rail_y0 + hatch_fuse_y), zt_w, hub_in_w + 2.4, hatch_fuse_y - hub_rail_y0, 1.1))
+        zb_w = z_hub - hub_in_h * 0.5 - 0.95
+        zt_w = z_hub + hub_in_h * 0.5 + 0.95
+        hatch_internals.append(make_box_c(hub_in_x, 0.5 * (hub_rail_y0 + hatch_fuse_y), z_hub, 1.4, hatch_fuse_y - hub_rail_y0, hub_in_h + 3.3))
+        hatch_internals.append(make_box_c(hub_out_x, 0.5 * (hub_rail_y0 + hatch_fuse_y), z_hub, 1.4, hatch_fuse_y - hub_rail_y0, hub_in_h + 3.3))
+        hatch_internals.append(make_box_c(hb["cx"], 0.5 * (hub_rail_y0 + hatch_fuse_y), zb_w, hub_in_w + 3.0, hatch_fuse_y - hub_rail_y0, 1.4))
+        hatch_internals.append(make_box_c(hb["cx"], 0.5 * (hub_rail_y0 + hatch_fuse_y), zt_w, hub_in_w + 3.0, hatch_fuse_y - hub_rail_y0, 1.4))
         # Direct rear hold-down pad on hatch
         hatch_internals.append(make_box_c(hb["cx"], 0.5 * (hb["cy"] + hb["d"] * 0.5 + 0.8 + hatch_fuse_y), z_hub, 5.0, hatch_fuse_y - (hb["cy"] + hb["d"] * 0.5 + 0.8), 6.0))
     # Solid continuous plastic isolation divider bar between 3V3 & GND hubs!
-    hatch_internals.append(make_box_c(hb["cx"], 0.5 * (14.0 + hatch_fuse_y), 0.5 * (hb["z3"] + hb["zg"]), hub_in_w + 2.4, hatch_fuse_y - 14.0, 3.2))
+    hatch_internals.append(make_box_c(hb["cx"], 0.5 * (14.0 + hatch_fuse_y), 0.5 * (hb["z3"] + hb["zg"]), hub_in_w + 3.0, hatch_fuse_y - 14.0, 3.2))
 
-    # Hatch-Mounted MAX98357A Amp Cradle (-X = -29.8 .. -9.2)
+    # Hatch-Mounted MAX98357A Amp Cradle (1.4 mm stout walls at -X)
     amp_in_w = a["w"] + 1.3  # 19.2
     amp_in_h = a["h"] + slip  # 32.1
-    amp_rail_y0 = a["cy"] - 3.0  # +15.0
-    amp_in_x = a["cx"] + amp_in_w * 0.5 + 0.65
-    amp_out_x = a["cx"] - amp_in_w * 0.5 - 0.65
-    a_zb = a["cz"] - amp_in_h * 0.5 - 0.8
-    a_zt = a["cz"] + amp_in_h * 0.5 + 0.8
-    hatch_internals.append(make_box_c(amp_in_x, 0.5 * (amp_rail_y0 + hatch_fuse_y), a["cz"], 1.1, hatch_fuse_y - amp_rail_y0, amp_in_h + 2.4))
-    hatch_internals.append(make_box_c(amp_out_x, 0.5 * (amp_rail_y0 + hatch_fuse_y), a["cz"], 1.1, hatch_fuse_y - amp_rail_y0, amp_in_h + 2.4))
-    hatch_internals.append(make_box_c(a["cx"], 0.5 * (amp_rail_y0 + hatch_fuse_y), a_zb, amp_in_w + 2.4, hatch_fuse_y - amp_rail_y0, 1.1))
-    hatch_internals.append(make_box_c(a["cx"], 0.5 * (amp_rail_y0 + hatch_fuse_y), a_zt, amp_in_w + 2.4, hatch_fuse_y - amp_rail_y0, 1.1))
+    amp_rail_y0 = a["cy"] + 1.0  # +19.0 (stout 16.4 mm cradle walls, 0 overhangs!)
+    amp_in_x = a["cx"] + amp_in_w * 0.5 + 0.80
+    amp_out_x = a["cx"] - amp_in_w * 0.5 - 0.80
+    a_zb = a["cz"] - amp_in_h * 0.5 - 0.95
+    a_zt = a["cz"] + amp_in_h * 0.5 + 0.95
+    hatch_internals.append(make_box_c(amp_in_x, 0.5 * (amp_rail_y0 + hatch_fuse_y), a["cz"], 1.4, hatch_fuse_y - amp_rail_y0, amp_in_h + 3.3))
+    hatch_internals.append(make_box_c(amp_out_x, 0.5 * (amp_rail_y0 + hatch_fuse_y), a["cz"], 1.4, hatch_fuse_y - amp_rail_y0, amp_in_h + 3.3))
+    hatch_internals.append(make_box_c(a["cx"], 0.5 * (amp_rail_y0 + hatch_fuse_y), a_zb, amp_in_w + 3.0, hatch_fuse_y - amp_rail_y0, 1.4))
+    hatch_internals.append(make_box_c(a["cx"], 0.5 * (amp_rail_y0 + hatch_fuse_y), a_zt, amp_in_w + 3.0, hatch_fuse_y - amp_rail_y0, 1.4))
     hatch_internals.append(make_box_c(a["cx"], 0.5 * (a["cy"] + a["d"] * 0.5 + 0.6 + hatch_fuse_y), a["cz"], 5.0, hatch_fuse_y - (a["cy"] + a["d"] * 0.5 + 0.6), 6.0))
 
-    # Speaker & ESP32 Rear Hold-Down Braces (spk_brace centered X=±6.5, clearing Amp/Hubs & JST coupler Y<=13.2!)
-    spk_brace_l = make_box_c(-6.5, 0.5 * (hatch_fuse_y + 13.8), k["cz"] + 15.0, 3.8, hatch_fuse_y - 13.8, 4.0)
-    spk_brace_r = make_box_c(+6.5, 0.5 * (hatch_fuse_y + 13.8), k["cz"] + 15.0, 3.8, hatch_fuse_y - 13.8, 4.0)
+    # Speaker & ESP32 Rear Hold-Down Braces (stout >=4.4 mm beams)
+    spk_brace_l = make_box_c(-6.5, 0.5 * (hatch_fuse_y + 13.8), k["cz"] + 15.0, 4.4, hatch_fuse_y - 13.8, 4.6)
+    spk_brace_r = make_box_c(+6.5, 0.5 * (hatch_fuse_y + 13.8), k["cz"] + 15.0, 4.4, hatch_fuse_y - 13.8, 4.6)
     esp_brace_l = make_box_c(-10.0, 0.5 * (32.0 + hatch_fuse_y), e["z_top"] - 10.0, 4.0, hatch_fuse_y - 32.0, 4.4)
     esp_brace_r = make_box_c(+10.0, 0.5 * (32.0 + hatch_fuse_y), e["z_top"] - 10.0, 4.0, hatch_fuse_y - 32.0, 4.4)
 
@@ -1198,7 +1197,7 @@ def build_limbs_and_tracks(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape
         x_wire_in = lx + side * 2.0
         x_wire_out = x_out + side * 2.0
         wire_uch = make_box_c(0.5 * (x_wire_in + x_wire_out), 0.0, 40.0, abs(x_wire_out - x_wire_in), 4.2, 18.0)
-        leg_wt_pkt = make_box_c(0.5 * (lx + side * 2.5 + x_wire_out), 0.0, 34.5, abs(x_wire_out - (lx + side * 2.5)), 9.6, 8.5)
+        leg_wt_pkt = make_box_c(0.5 * (lx + side * 2.5 + x_wire_out), 0.0, 34.8, abs(x_wire_out - (lx + side * 2.5)), 11.0, 11.6)
         x_rel_in = lx - side * 3.8
         x_rel_out = x_out + side * 4.0
         rel_xc = 0.5 * (x_rel_in + x_rel_out)
@@ -1288,10 +1287,10 @@ def build_limbs_and_tracks(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape
 
         x_start = min(tx_in, tx_out)
         pod_body = make_track_prism(x_start, lg["tr_w"], inset=0.0)
-        # Deep hollow interior on open inner face (tx_in) -> 1.65 mm outer face + 2.25 mm belt wall
-        pod_hollow_x0 = (tx_in - 1.0) if side > 0 else (tx_out + 1.65)
-        pod_hollow = make_track_prism(pod_hollow_x0, lg["tr_w"] - 0.65, inset=2.25)
-        axle_boss = make_cyl_x(tx_mid, 0.0, lg["axle_z"], 8.5, lg["tr_w"])
+        # Deep hollow interior on open inner face (tx_in) -> 1.30 mm outer face + 1.75 mm belt wall
+        pod_hollow_x0 = (tx_in - 1.0) if side > 0 else (tx_out + 1.30)
+        pod_hollow = make_track_prism(pod_hollow_x0, lg["tr_w"] - 0.30, inset=1.75)
+        axle_boss = make_cyl_x(tx_mid, 0.0, lg["axle_z"], 7.35, lg["tr_w"])
 
         # Deep 1.2 mm 3D tread lugs wrapping straight across +-X around perimeter (0 overhangs!)
         grooves = []
@@ -1333,8 +1332,8 @@ def build_limbs_and_tracks(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape
             App.Vector(tx_in + side * 16.1, 0.0, lg["axle_z"]),
             App.Vector(-side, 0, 0),
         )
-        # Open-side N20 motor pocket inside inner half (|X| = 46..58 -> 0 overhangs!)
-        n20_bay = make_box_c(tx_in + side * (lg["n20_h"] * 0.5), -14.0, lg["axle_z"] + 15.0, lg["n20_h"] + 1.5, lg["n20_len"] + 2.0, lg["n20_w"] + 3.0)
+        # Open-side N20 motor pocket inside inner half (|X| = 46..59 -> 0 overhangs!)
+        n20_bay = make_box_c(tx_in + side * (lg["n20_h"] * 0.5 + 0.5), -14.0, lg["axle_z"] + 15.0, lg["n20_h"] + 2.5, lg["n20_len"] + 6.0, lg["n20_w"] + 6.0)
 
         pod_part = pod_body.cut(pod_hollow).fuse(axle_boss)
         pod_part = cut_all(pod_part, grooves + roller_cuts + [pin_hole_1, pin_hole_2, bore, catch_step, catch_cone_step, catch_cone_in, n20_bay])
@@ -1354,9 +1353,9 @@ def build_limbs_and_tracks(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape
         sp_part = cut_all(fuse_all([plate, sp_pin_1, sp_pin_2]), sp_cuts)
         side_plates_list.append(sp_part)
 
-        # V3_4d_Track_Wheel_Rings_LR (Teal top track wheel donut + 0.12 mm press-fit pins)
+        # V3_4d_Track_Wheel_Rings_LR (Teal top track wheel donut, flat outer face + 0.12 mm press-fit pins)
         wr_x0 = tx_out + side * 1.2
-        wr_disc = Part.makeCone(8.8, 8.1, 1.4, App.Vector(wr_x0, 0.0, 47.0), App.Vector(side, 0, 0))
+        wr_disc = make_cyl_x(wr_x0 + side * 0.7, 0.0, 47.0, 8.5, 1.4)
         wr_hole = make_cyl_x(wr_x0 + side * 0.7, 0.0, 47.0, 4.8, 3.0)
         wr_pin_1 = make_cyl_x(wr_x0 - side * 0.50, -5.5, 47.0, 1.20, 1.1)
         wr_pin_2 = make_cyl_x(wr_x0 - side * 0.50, +5.5, 47.0, 1.20, 1.1)
@@ -1389,8 +1388,8 @@ def build_limbs_and_tracks(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape
             sh_parts.append(make_cyl_x(xm, 0.0, sh_z, rad_s, dx_w))
         hub_body = fuse_all(sh_parts)
         # Weight-saving open inner annular pocket (faces UP +Z_bed during printing -> 0 overhangs!)
-        pock_out = make_cyl_x(ax_in + side * 8.2, 0.0, sh_z, 13.0, 17.5)
-        pock_in = make_cyl_x(ax_in + side * 8.2, 0.0, sh_z, 6.2, 19.5)
+        pock_out = make_cyl_x(ax_in + side * 8.6, 0.0, sh_z, 13.0, 18.2)
+        pock_in = make_cyl_x(ax_in + side * 8.6, 0.0, sh_z, 6.2, 20.2)
         hub_pocket = pock_out.cut(pock_in)
 
         # 360-Rotatable Split-Barb Torso Socket Peg (extends inside arm_boss X=±31.5 to ±29.0, barb R=5.55!)
@@ -1446,8 +1445,8 @@ def build_limbs_and_tracks(dd: dict) -> tuple[Part.Shape, Part.Shape, Part.Shape
         uarm_solid = cut_all(fuse_all([hub_body, upper_bicep, peg, sh_barb1, sh_barb2]), [hub_pocket, sh_slit, sock_bore, sock_catch, sock_cone, shcap_hole])
         upper_arms_list.append(uarm_solid)
 
-        # V3_5b_Shoulder_Caps_LR (Big Ø20.5 Teal Domed Caps + 0.12 mm press-fit pin)
-        scap_disc = Part.makeCone(ac["cap_d"] * 0.5, ac["cap_d"] * 0.5 - 1.2, 2.0, App.Vector(ax_out, 0.0, sh_z), App.Vector(side, 0, 0))
+        # V3_5b_Shoulder_Caps_LR (Big Ø20.5 Teal Flat-Face Caps + 0.12 mm press-fit pin)
+        scap_disc = make_cyl_x(ax_out + side * 1.0, 0.0, sh_z, ac["cap_d"] * 0.5, 2.0)
         scap_pin = make_cyl_x(ax_out - side * 1.1, 0.0, sh_z, 1.20, 2.4)
         shcaps_list.append(fuse_all([scap_disc, scap_pin]))
 
