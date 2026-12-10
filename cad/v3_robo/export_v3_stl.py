@@ -117,6 +117,44 @@ def orient_for_flat_bed(name: str, shape: Part.Shape) -> Part.Shape:
         s_left.translate(App.Vector(+0.5 * bb_l.XLength + 5.0, 0.0, 0.0))
         return Part.Compound([s_right, s_left])
 
+    if name == "V3_6_Retainer_Clips":
+        # Rotate each clip/pin/bar so its largest planar face sits dead-flat on Z_bed=0, then pack neatly in a grid!
+        flat_solids = []
+        for s in shape.Solids:
+            planes = [f for f in s.Faces if "Plane" in str(f.Surface)]
+            if planes:
+                largest = max(planes, key=lambda f: f.Area)
+                u, v = largest.Surface.parameter(largest.CenterOfMass)
+                n_face = largest.normalAt(u, v)
+                if largest.Orientation == "Reversed":
+                    n_face = n_face * (-1.0)
+                rot = App.Rotation(n_face, App.Vector(0.0, 0.0, -1.0))
+                sc = s.copy()
+                sc.transformShape(App.Placement(App.Vector(), rot).toMatrix())
+            else:
+                sc = s.copy()
+            flat_solids.append(_drop_z_zero(sc))
+
+        flat_solids.sort(key=lambda s: -s.BoundBox.XLength * s.BoundBox.YLength)
+        cols = 4
+        gap = 5.0
+        rows = [flat_solids[i:i + cols] for i in range(0, len(flat_solids), cols)]
+        packed = []
+        cur_y = 0.0
+        for row in rows:
+            row_h = max(s.BoundBox.YLength for s in row)
+            row_w = sum(s.BoundBox.XLength for s in row) + gap * max(0, len(row) - 1)
+            cur_x = -0.5 * row_w
+            for s in row:
+                bb = s.BoundBox
+                sc = s.copy()
+                sc.translate(App.Vector(cur_x + 0.5 * bb.XLength, cur_y + 0.5 * row_h, 0.0))
+                packed.append(sc)
+                cur_x += bb.XLength + gap
+            cur_y += row_h + gap
+        comp = Part.Compound(packed)
+        return _drop_z_zero(comp)
+
     return _drop_z_zero(shape)
 
 
@@ -186,6 +224,16 @@ def export_all() -> None:
     tot_w2 = 0.0
     tot_w3 = 0.0
     tot_ovh = 0.0
+    reusable_unchanged = {
+        "V3_1c_Top_Button_Cap",
+        "V3_1d_Visor_Bezel",
+        "V3_1e_Ear_Caps_LR",
+        "V3_4c_Track_Side_Plates_LR",
+        "V3_4d_Track_Wheel_Rings_LR",
+        "V3_5b_Shoulder_Caps_LR",
+    }
+    changed_w2 = 0.0
+    reusable_w2 = 0.0
 
     for obj in shells_grp.Group:
         name = obj.Name
@@ -231,6 +279,10 @@ def export_all() -> None:
         tot_w2 += w2
         tot_w3 += w3
         tot_ovh += ovh_mm2
+        if name in reusable_unchanged:
+            reusable_w2 += w2
+        else:
+            changed_w2 += w2
 
         bb = mesh.BoundBox
         assert abs(bb.ZMin) < 1e-4, f"{name}: ZMin={bb.ZMin} != 0.0"
@@ -245,6 +297,7 @@ def export_all() -> None:
     App.closeDocument(doc.Name)
     print("-" * 100)
     print(f"  TOTAL {n_parts} PARTS: solid vol={tot_vol:.1f} cm^3 | 2-wall/15%={tot_w2:.1f} g | 3-wall/15%={tot_w3:.1f} g | total >45° overhang={tot_ovh:.1f} mm^2")
+    print(f"  REPRINT BREAKDOWN (@ ₹7.5/g PLA+): Changed (10 parts) = {changed_w2:.1f} g (₹{changed_w2*7.5:.0f}) | Reusable Existing (6 trim parts) = {reusable_w2:.1f} g (saved ₹{reusable_w2*7.5:.0f}) | Full Kit = {tot_w2:.1f} g (₹{tot_w2*7.5:.0f})")
     print(f"  Exported to: {STL_DIR}")
 
 
