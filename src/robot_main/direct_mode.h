@@ -19,6 +19,7 @@
 // ============================================================================
 
 #include <mbedtls/base64.h>
+#include "voice_cues.h"
 
 static constexpr size_t DIRECT_WAV_HEADER_BYTES = 44;
 static constexpr size_t DIRECT_WAV_CAP          = DIRECT_WAV_HEADER_BYTES + MAX_RECORD_SAMPLES * sizeof(int16_t);
@@ -102,6 +103,50 @@ public:
     bool overflowed() const { return _overflow; }
 };
 
+static int g_lastDirectHttpStatus = 0;
+static bool g_lastLlmEmpty = false;  // cloud answered 200 but with no text at all (distinct from an explicit [SILENCE])
+
+static uint8_t wifiSignalRating(int& outRssi) {
+    if (WiFi.status() != WL_CONNECTED) {
+        outRssi = -127;
+        return 0;
+    }
+    outRssi = WiFi.RSSI();
+    if (outRssi >= -60) return 5;
+    if (outRssi >= -69) return 4;
+    if (outRssi >= -77) return 3;
+    if (outRssi >= -84) return 2;
+    return 1;
+}
+
+static void streamProgmemToSink(RobotVoiceI2SSink& speaker, const int16_t* progmemSamples, size_t sampleCount) {
+    int16_t chunk[1024];
+    size_t offset = 0;
+    while (offset < sampleCount) {
+        size_t n = sampleCount - offset;
+        if (n > 1024) n = 1024;
+        memcpy_P(chunk, progmemSamples + offset, n * sizeof(int16_t));
+        speaker.write(reinterpret_cast<const uint8_t*>(chunk), n * sizeof(int16_t));
+        offset += n;
+    }
+}
+
+static void directSpeakWifiStrengthWarning(uint8_t rating) {
+    if (rating > 5) rating = 5;
+    Serial.printf("[WIFI] Poor internet strength (%u/5) -> speaking offline warning\n", rating);
+    ESP_ERROR_CHECK(i2s_set_clk(AMP_I2S_PORT, VOICE_CUE_SAMPLE_RATE, I2S_BITS_PER_SAMPLE_16BIT, I2S_CHANNEL_STEREO));
+    g_activeExpression = EXPR_SAD;
+    RobotVoiceI2SSink speaker(g_prebufPsram, PREBUFFER_BYTES);
+    speaker.reset();
+    streamProgmemToSink(speaker, kCueWifiPrefixPcm, VOICE_CUE_WIFI_PREFIX_SAMPLES);
+    streamProgmemToSink(speaker, kCueDigitsPcm[rating], kCueDigitsSamples[rating]);
+    streamProgmemToSink(speaker, kCueWifiSuffixPcm, VOICE_CUE_WIFI_SUFFIX_SAMPLES);
+    speaker.flushRemaining();
+    g_activeExpression = EXPR_NEUTRAL;
+    g_robotState = STATE_IDLE;
+    flushMicAfterPlayback();
+}
+
 // One HTTPS (or HTTP for a LAN Chit URL) POST. Returns HTTP status, or a negative
 // HTTPClient error code (including stream failure / PSRAM overflow).
 static int directPost(const String& url, const char* rootCaPem,
@@ -134,6 +179,7 @@ static int directPost(const String& url, const char* rootCaPem,
         }
     }
     http.end();
+    g_lastDirectHttpStatus = status;
     return status;
 }
 
@@ -281,10 +327,11 @@ static bool consumeTagCaseInsensitive(String& text, const char* upperTag) {
 }
 
 static bool directInteractAudioGemini(size_t sampleCount, String& reply, String& outNewId,
-                                      bool& outIsSilence) {
+                                      bool& outIsSilence, const String& modelOverride = String()) {
     reply = "";
     outNewId = "";
     outIsSilence = false;
+    g_lastLlmEmpty = false;
 
     if (g_geminiInteractionId.length() > 0) {
         if ((millis() - g_geminiLastTurnMs) >= DIRECT_SESSION_IDLE_MS) {
@@ -304,7 +351,7 @@ static bool directInteractAudioGemini(size_t sampleCount, String& reply, String&
     String prefix;
     prefix.reserve(1024);
     prefix += "{\"model\":\"";
-    prefix += g_cfg.llmModel;
+    prefix += (modelOverride.length() > 0) ? modelOverride : g_cfg.llmModel;
     prefix += "\"";
     if (g_geminiInteractionId.length() > 0 && isSafeSecret(g_geminiInteractionId, 256)) {
         prefix += ",\"previous_interaction_id\":\"";
@@ -344,6 +391,7 @@ static bool directInteractAudioGemini(size_t sampleCount, String& reply, String&
     if ((status == 400 || status == 404) && g_geminiInteractionId.length() > 0) {
         Serial.printf("[DIRECT] Stale interaction id rejected (HTTP %d) -> resetting\n", status);
         directResetSession("HTTP 400/404 stale id");
+        g_lastDirectHttpStatus = 0;  // a stale session id is not a model failure -> must not trigger model switching
         return false;
     }
     if (status != 200) {
@@ -356,7 +404,12 @@ static bool directInteractAudioGemini(size_t sampleCount, String& reply, String&
 
     String upper = reply;
     upper.toUpperCase();
-    if (reply.length() == 0 || upper.indexOf("[SILENCE]") >= 0) {
+    if (reply.length() == 0) {
+        Serial.println("[DIRECT] Cloud returned an empty reply");
+        g_lastLlmEmpty = true;
+        return false;
+    }
+    if (upper.indexOf("[SILENCE]") >= 0) {
         outIsSilence = true;
         outNewId = "";
         return true;
@@ -500,9 +553,23 @@ static void directPlayLocalChime(bool isSleepChime) {
     flushMicAfterPlayback();
 }
 
+static void directPlayProgmemCue(const int16_t* progmemSamples, size_t sampleCount,
+                                 uint32_t sampleRate, RobotExpression expr,
+                                 RobotState restoreState) {
+    ESP_ERROR_CHECK(i2s_set_clk(AMP_I2S_PORT, sampleRate, I2S_BITS_PER_SAMPLE_16BIT, I2S_CHANNEL_STEREO));
+    g_activeExpression = expr;
+    RobotVoiceI2SSink speaker(g_prebufPsram, PREBUFFER_BYTES);
+    speaker.reset();
+    streamProgmemToSink(speaker, progmemSamples, sampleCount);
+    speaker.flushRemaining();
+    g_activeExpression = EXPR_NEUTRAL;
+    g_robotState = restoreState;
+}
+
 // Locates the base64 audio inside the Gemini TTS JSON *in place* (no JSON DOM:
 // the payload is ~0.5 MB and would exhaust internal SRAM), then decodes it into PSRAM.
-static bool directSynthesize(const String& text, size_t& pcmBytes, uint32_t& sampleRate) {
+static bool directSynthesizeWithModel(const String& model, const String& text,
+                                      size_t& pcmBytes, uint32_t& sampleRate, int& outStatus) {
     JsonDocument doc;
     doc["contents"][0]["parts"][0]["text"] = text;
     doc["generationConfig"]["responseModalities"][0] = "AUDIO";
@@ -511,11 +578,11 @@ static bool directSynthesize(const String& text, size_t& pcmBytes, uint32_t& sam
     serializeJson(doc, body);
 
     PsramCaptureSink sink(g_directRespPsram, DIRECT_RESP_CAP);
-    String url = String(DIRECT_GEMINI_BASE) + g_cfg.ttsModel + ":generateContent";
-    int status = directPost(url, GOOGLE_API_ROOT_CA_PEM, "x-goog-api-key", g_cfg.geminiKey,
-                            reinterpret_cast<const uint8_t*>(body.c_str()), body.length(), sink);
-    if (status != 200) {
-        Serial.printf("[DIRECT] TTS HTTP %d: %.200s\n", status, sink.c_str());
+    String url = String(DIRECT_GEMINI_BASE) + model + ":generateContent";
+    outStatus = directPost(url, GOOGLE_API_ROOT_CA_PEM, "x-goog-api-key", g_cfg.geminiKey,
+                           reinterpret_cast<const uint8_t*>(body.c_str()), body.length(), sink);
+    if (outStatus != 200) {
+        Serial.printf("[DIRECT] TTS (%s) HTTP %d: %.200s\n", model.c_str(), outStatus, sink.c_str());
         return false;
     }
 
@@ -551,6 +618,51 @@ static bool directSynthesize(const String& text, size_t& pcmBytes, uint32_t& sam
     return pcmBytes > 0;
 }
 
+static bool directSynthesizeWithFallback(const String& text, size_t& pcmBytes, uint32_t& sampleRate) {
+    static const char* const kFallbacks[] = {
+        "gemini-3.8-flash-lite-tts",
+        "gemini-3.8-flash-tts",
+        "gemini-3.1-flash-tts-preview",
+        "gemini-2.5-flash-preview-tts",
+    };
+    String candidates[5];
+    size_t count = 0;
+    candidates[count++] = g_cfg.ttsModel;
+    for (const char* fb : kFallbacks) {
+        bool dup = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (candidates[i] == fb) { dup = true; break; }
+        }
+        if (!dup && count < 5) candidates[count++] = fb;
+    }
+
+    int status = 0;
+    if (directSynthesizeWithModel(candidates[0], text, pcmBytes, sampleRate, status)) {
+        return true;
+    }
+    // Only auto-switch on quota/transient server/network errors (never on 400/401 auth errors)
+    if (status != 429 && status < 500 && status > 0) {
+        return false;
+    }
+
+    Serial.println("[DIRECT] Primary TTS failed -> notifying user and switching model...");
+    directPlayProgmemCue(kCueSwitchingPcm, VOICE_CUE_SWITCHING_SAMPLES,
+                         VOICE_CUE_SAMPLE_RATE, EXPR_NEUTRAL, STATE_THINKING);
+
+    for (size_t i = 1; i < count; ++i) {
+        if (directSynthesizeWithModel(candidates[i], text, pcmBytes, sampleRate, status)) {
+            Serial.printf("[DIRECT] Switched active TTS model -> %s\n", candidates[i].c_str());
+            g_cfg.ttsModel = candidates[i];
+            configSaveTtsModel(candidates[i]);
+            return true;
+        }
+        if (status != 429 && status < 500 && status > 0) {
+            return false;
+        }
+    }
+    return false;
+}
+
 static void directShowError(const char* stage) {
     Serial.printf("[DIRECT] Turn aborted at %s stage (no retry) | Free Heap: %u\n", stage, ESP.getFreeHeap());
     i2s_zero_dma_buffer(AMP_I2S_PORT);
@@ -559,13 +671,55 @@ static void directShowError(const char* stage) {
     g_robotState = STATE_IDLE;
 }
 
+// Spoken (offline, from Flash) failure feedback: the robot has no monitor, so the user must hear what happened.
+static void directFailWithCue(const char* stage, bool networkFailure) {
+    Serial.printf("[DIRECT] Turn aborted at %s stage (no retry) | spoken cue: %s | Free Heap: %u\n",
+                  stage, networkFailure ? "internet-not-responding" : "something-went-wrong", ESP.getFreeHeap());
+    g_robotState = STATE_ERROR;
+    if (networkFailure) {
+        directPlayProgmemCue(kCueNetfailPcm, VOICE_CUE_NETFAIL_SAMPLES, VOICE_CUE_SAMPLE_RATE, EXPR_SAD, STATE_ERROR);
+    } else {
+        directPlayProgmemCue(kCueGenerrPcm, VOICE_CUE_GENERR_SAMPLES, VOICE_CUE_SAMPLE_RATE, EXPR_SAD, STATE_ERROR);
+    }
+    flushMicAfterPlayback();
+    g_robotState = STATE_IDLE;
+}
+
+// Cloud answered but gave no usable words.
+static void directFailNoWords(const char* stage) {
+    Serial.printf("[DIRECT] Turn aborted at %s stage (empty reply) | spoken cue: out-of-words | Free Heap: %u\n",
+                  stage, ESP.getFreeHeap());
+    g_robotState = STATE_ERROR;
+    directPlayProgmemCue(kCueNowordsPcm, VOICE_CUE_NOWORDS_SAMPLES, VOICE_CUE_SAMPLE_RATE, EXPR_SAD, STATE_ERROR);
+    flushMicAfterPlayback();
+    g_robotState = STATE_IDLE;
+}
+
+// Quota (429), gone model (404) or server-side (5xx) failures are worth retrying on another model.
+static bool directLlmStatusSwitchable(int s) {
+    return s == 429 || s == 404 || s >= 500;
+}
+
 static void processDirectTurn(size_t sampleCount) {
     if (g_cfg.geminiKey.length() == 0 || (g_cfg.llm == "chit" && g_cfg.chitKey.length() == 0)) {
         Serial.println("[DIRECT] Missing API key. POST gemini_api_key (and chit_api_key for llm=chit) to /config.");
         directShowError("config");
         return;
     }
+    int rssi = -127;
+    uint8_t rating = wifiSignalRating(rssi);
+    Serial.printf("[WIFI] RSSI=%d dBm -> rating %u/5\n", rssi, rating);
+    if (rating <= 2) {
+        directSpeakWifiStrengthWarning(rating);
+        return;
+    }
     if (!ensureWiFiAndClock()) {
+        rating = wifiSignalRating(rssi);
+        if (rating <= 2) {
+            directSpeakWifiStrengthWarning(rating);
+        } else {
+            directFailWithCue("net", true);
+        }
         return;
     }
     g_robotState = STATE_THINKING;
@@ -580,9 +734,53 @@ static void processDirectTurn(size_t sampleCount) {
 
     if (useGeminiInteractions) {
         bool isSilence = false;
-        if (!directInteractAudioGemini(sampleCount, reply, newInteractionId, isSilence)) {
-            directShowError("LLM");
-            flushMicAfterPlayback();
+        bool llmOk = directInteractAudioGemini(sampleCount, reply, newInteractionId, isSilence);
+        if (!llmOk && directLlmStatusSwitchable(g_lastDirectHttpStatus)) {
+            // Tell the listener what is happening, then try the next available models in turn.
+            static const char* const kLlmFallbacks[] = {
+                "gemini-3.1-flash-lite-preview",
+                "gemini-3.5-flash-lite",
+                "gemini-3-flash-preview",
+                "gemini-3.5-flash",
+            };
+            Serial.printf("[DIRECT] LLM '%s' failed (HTTP %d) -> notifying user and switching model...\n",
+                          g_cfg.llmModel.c_str(), g_lastDirectHttpStatus);
+            directPlayProgmemCue(kCueSwitchingPcm, VOICE_CUE_SWITCHING_SAMPLES,
+                                 VOICE_CUE_SAMPLE_RATE, EXPR_NEUTRAL, STATE_THINKING);
+            for (const char* fb : kLlmFallbacks) {
+                if (g_cfg.llmModel == fb) continue;
+                llmOk = directInteractAudioGemini(sampleCount, reply, newInteractionId, isSilence, String(fb));
+                if (llmOk) {
+                    Serial.printf("[DIRECT] Answered by fallback LLM -> %s (this turn only)\n", fb);
+                    break;
+                }
+                Serial.printf("[DIRECT] Fallback LLM %s failed (HTTP %d)\n", fb, g_lastDirectHttpStatus);
+                if (!directLlmStatusSwitchable(g_lastDirectHttpStatus)) break;
+            }
+            if (!llmOk && directLlmStatusSwitchable(g_lastDirectHttpStatus)) {
+                Serial.println("[DIRECT] All LLM models failed -> speaking dizzy cue & sleeping");
+                directPlayProgmemCue(kCueDizzySleepPcm, VOICE_CUE_DIZZY_SLEEP_SAMPLES,
+                                     VOICE_CUE_SAMPLE_RATE, EXPR_SAD, STATE_IDLE);
+                g_robotAwake = false;
+                wakeWordReset();
+                directResetSession("all llm failed");
+                flushMicAfterPlayback();
+                return;
+            }
+        }
+        if (!llmOk) {
+            if (g_lastLlmEmpty) {
+                directFailNoWords("LLM");
+                return;
+            }
+            if (g_lastDirectHttpStatus < 0) {
+                rating = wifiSignalRating(rssi);
+                if (rating <= 2) {
+                    directSpeakWifiStrengthWarning(rating);
+                    return;
+                }
+            }
+            directFailWithCue("LLM", g_lastDirectHttpStatus < 0);
             return;
         }
         t2 = millis();
@@ -601,7 +799,17 @@ static void processDirectTurn(size_t sampleCount) {
         }
     } else {
         String transcript;
-        if (!directTranscribe(sampleCount, transcript)) { directShowError("STT"); flushMicAfterPlayback(); return; }
+        if (!directTranscribe(sampleCount, transcript)) {
+            if (g_lastDirectHttpStatus < 0) {
+                rating = wifiSignalRating(rssi);
+                if (rating <= 2) {
+                    directSpeakWifiStrengthWarning(rating);
+                    return;
+                }
+            }
+            directFailWithCue("STT", g_lastDirectHttpStatus < 0);
+            return;
+        }
         t1 = millis();
         if (transcript.length() == 0) {
             Serial.println("[DIRECT] Empty transcript (silence/noise) -> idle");
@@ -611,9 +819,12 @@ static void processDirectTurn(size_t sampleCount) {
         }
         Serial.printf("[DIRECT] You said: %s\n", transcript.c_str());
 
-        if (!directReplyChit(transcript, reply) || reply.length() == 0) {
-            directShowError("LLM");
-            flushMicAfterPlayback();
+        if (!directReplyChit(transcript, reply)) {
+            directFailWithCue("LLM", g_lastDirectHttpStatus < 0);
+            return;
+        }
+        if (reply.length() == 0) {
+            directFailNoWords("LLM");
             return;
         }
         t2 = millis();
@@ -621,15 +832,21 @@ static void processDirectTurn(size_t sampleCount) {
 
     const char* tagLabel = "";
     const RobotExpression expr = extractExpressionTag(reply, tagLabel);
-    if (reply.length() == 0) { directShowError("LLM"); flushMicAfterPlayback(); return; }
+    if (reply.length() == 0) { directFailNoWords("LLM"); return; }
     Serial.printf("[DIRECT] Robot says: %s%s\n", tagLabel, reply.c_str());
 
     const uint32_t tTts0 = millis();
     size_t pcmBytes = 0;
     uint32_t sampleRate = TTS_DEFAULT_RATE;
-    if (!directSynthesize(reply, pcmBytes, sampleRate)) {
-        Serial.println("[DIRECT] Cloud TTS unavailable (HTTP 429/5xx) -> playing local robot chime fallback");
-        directSynthesizeLocalChime(sleepTag, pcmBytes, sampleRate);
+    if (!directSynthesizeWithFallback(reply, pcmBytes, sampleRate)) {
+        Serial.println("[DIRECT] All TTS models failed -> speaking dizzy cue & sleeping");
+        directPlayProgmemCue(kCueDizzySleepPcm, VOICE_CUE_DIZZY_SLEEP_SAMPLES,
+                             VOICE_CUE_SAMPLE_RATE, EXPR_SAD, STATE_IDLE);
+        g_robotAwake = false;
+        wakeWordReset();
+        directResetSession("all tts failed");
+        flushMicAfterPlayback();
+        return;
     }
     const uint32_t t3 = millis();
 

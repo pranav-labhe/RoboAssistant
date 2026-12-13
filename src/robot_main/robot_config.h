@@ -70,7 +70,7 @@ static void configSetDefaults(RobotConfig& c) {
     c.geminiKey    = DIRECT_GEMINI_API_KEY;
     c.sttModel     = "gemini-3.1-flash-lite";
     c.llmModel     = "gemini-3.1-flash-lite";
-    c.ttsModel     = "gemini-2.5-flash-preview-tts";
+    c.ttsModel     = "gemini-3.8-flash-lite-tts";
     c.ttsVoice     = "Puck";
     c.chitUrl      = "https://api.chitt.online";
     c.chitKey      = DIRECT_CHIT_API_KEY;
@@ -122,6 +122,12 @@ static bool configSave(const RobotConfig& c) {
     g_prefs.putString("chit_key", c.chitKey);
     g_prefs.end();
     return ok;
+}
+
+static void configSaveTtsModel(const String& model) {
+    if (!g_prefs.begin("robo", false)) return;
+    g_prefs.putString("tts_m", model);
+    g_prefs.end();
 }
 
 // ---------------------------------------------------------------------------

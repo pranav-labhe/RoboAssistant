@@ -51,6 +51,7 @@ static volatile RobotExpression g_activeExpression = EXPR_NEUTRAL;
 static volatile int32_t         g_speechBouncePx   = 0; // 0..18 px vertical bounce during speech
 static volatile uint32_t        g_servoWaveStartMs = 0; // Non-blocking servo wave start timestamp (0 = idle)
 static volatile bool            g_robotAwake       = true; // false = sleeping, waiting for "Hey Robo"
+static volatile bool            g_turnBusy         = false; // bit-flag lock: ignore all new voice input while 1 request is processing
 static uint32_t                 g_awakeLastActivityMs = 0;
 
 static constexpr i2s_port_t MIC_I2S_PORT       = I2S_NUM_0;
@@ -791,11 +792,19 @@ static void processGatewayTurn(size_t sampleCount) {
 }
 
 static void processTalkTurn(size_t sampleCount) {
+    if (g_turnBusy) {
+        return;
+    }
+    g_turnBusy = true;
     if (g_cfg.mode == "direct") {
         processDirectTurn(sampleCount);
     } else {
         processGatewayTurn(sampleCount);
     }
+    g_vadOnsetCount = 0;
+    g_prerollWriteIdx = 0;
+    g_prerollFull = false;
+    g_turnBusy = false;
 }
 
 void setup() {
@@ -825,6 +834,14 @@ void setup() {
 
     initAudioI2S();
     ensureWiFiAndClock();
+    {
+        int bootRssi = -127;
+        uint8_t bootRating = wifiSignalRating(bootRssi);
+        Serial.printf("[WIFI] Boot RSSI=%d dBm -> rating %u/5\n", bootRssi, bootRating);
+        if (bootRating <= 2) {
+            directSpeakWifiStrengthWarning(bootRating);
+        }
+    }
     configServerBegin();
     const bool wwReady = wakeWordInit();
     if (wakeGateActive() && !wwReady) {
@@ -869,6 +886,12 @@ void loop() {
         wakeWordReset();
         directResetSession("2 min idle -> sleep");
         Serial.println("[WAKE-OFFLINE] 2 min idle -> sleeping (say 'Hey Robo')");
+    }
+
+    // 0. Single-Request Bit-Flag Lock: drop any new voice/button input while a turn is processing
+    if (g_turnBusy) {
+        delay(10);
+        return;
     }
 
     // 1. Check GPIO 1 Button: Hold (>= 400 ms) = Push-to-Talk; Quick Tap (< 350 ms) = Toggle Hands-Free VAD
