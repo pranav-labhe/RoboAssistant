@@ -152,11 +152,88 @@ public:
 static RobotDisplay      g_tft;
 static lgfx::LGFX_Sprite g_faceSprite(&g_tft);
 
+static constexpr int32_t CLOCK_UTC_OFFSET_SEC = 19800;  // India Standard Time (UTC+5:30) for the sleeping clock
 static constexpr int FACE_BAND_W = 240;
 static constexpr int FACE_BAND_H = 140;
 static constexpr int FACE_BAND_Y = 50;
 
+// Full-screen (240x240) sleeping analog clock. Drawn in two passes through the existing 240x140 band sprite
+// (no extra memory): pass 1 = screen rows 0..139, pass 2 = rows 140..239. Redrawn once per second.
+static bool g_clockOnScreen = false;
+
+static void drawClockPass(int yOff, const struct tm& lt) {
+    static const char* const kDays[7] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+    static const char* const kMons[12] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                                          "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+    g_faceSprite.fillScreen(TFT_BLACK);
+    const int cx = 120, cy = 120 - yOff;
+    const uint16_t dimCyan    = g_tft.color565(0, 110, 130);
+    const uint16_t tickBright = g_tft.color565(0, 170, 195);
+    const uint16_t secColor   = g_tft.color565(255, 180, 30);
+
+    g_faceSprite.drawCircle(cx, cy, 117, dimCyan);
+    for (int i = 0; i < 60; ++i) {
+        const float a = i * (PI / 30.0f);
+        const bool hourTick = (i % 5) == 0;
+        const float r0 = hourTick ? 106.0f : 111.0f;
+        g_faceSprite.drawLine(cx + static_cast<int>(r0 * sinf(a)), cy - static_cast<int>(r0 * cosf(a)),
+                              cx + static_cast<int>(115.0f * sinf(a)), cy - static_cast<int>(115.0f * cosf(a)),
+                              hourTick ? tickBright : dimCyan);
+    }
+
+    g_faceSprite.setTextSize(2);
+    g_faceSprite.setTextDatum(lgfx::middle_center);
+    g_faceSprite.setTextColor(tickBright);
+    for (int n = 1; n <= 12; ++n) {
+        const float a = n * (PI / 6.0f);
+        char numBuf[4];
+        snprintf(numBuf, sizeof(numBuf), "%d", n);
+        g_faceSprite.drawString(numBuf, cx + static_cast<int>(88.0f * sinf(a)), cy - static_cast<int>(88.0f * cosf(a)));
+    }
+
+    // Date window below the centre (drawn before the hands so they pass over it, like a watch)
+    char dateBuf[16];
+    snprintf(dateBuf, sizeof(dateBuf), "%d %s", lt.tm_mday, kMons[lt.tm_mon % 12]);
+    g_faceSprite.setTextColor(dimCyan);
+    g_faceSprite.drawString(kDays[lt.tm_wday % 7], cx, cy + 30);
+    g_faceSprite.drawString(dateBuf, cx, cy + 48);
+    g_faceSprite.setTextDatum(lgfx::top_left);
+
+    const float aHour = ((lt.tm_hour % 12) + lt.tm_min / 60.0f) * (PI / 6.0f);
+    const float aMin  = (lt.tm_min + lt.tm_sec / 60.0f) * (PI / 30.0f);
+    const float aSec  = lt.tm_sec * (PI / 30.0f);
+    g_faceSprite.drawWideLine(cx, cy, cx + 52.0f * sinf(aHour), cy - 52.0f * cosf(aHour), 4.0f, tickBright);
+    g_faceSprite.drawWideLine(cx, cy, cx + 78.0f * sinf(aMin), cy - 78.0f * cosf(aMin), 3.0f, tickBright);
+    g_faceSprite.drawLine(cx, cy, cx + static_cast<int>(90.0f * sinf(aSec)), cy - static_cast<int>(90.0f * cosf(aSec)), secColor);
+    g_faceSprite.fillCircle(cx, cy, 5, secColor);
+}
+
 static void renderFaceFrame(RobotState state, uint32_t nowMs) {
+    // Sleeping + clock synced -> full-screen analog clock (updates once per second; skips the normal face band)
+    const time_t clockNowUtc = time(nullptr);
+    if (state == STATE_IDLE && !g_robotAwake && clockNowUtc > 1700000000) {
+        static int s_lastSec = -1;
+        const time_t nowLocal = clockNowUtc + CLOCK_UTC_OFFSET_SEC;
+        struct tm lt;
+        gmtime_r(&nowLocal, &lt);
+        if (!g_clockOnScreen) {
+            g_tft.fillScreen(TFT_BLACK);
+            s_lastSec = -1;
+        }
+        if (!g_clockOnScreen || lt.tm_sec != s_lastSec) {
+            drawClockPass(0, lt);
+            g_faceSprite.pushSprite(0, 0);
+            drawClockPass(140, lt);
+            g_faceSprite.pushSprite(0, 140);
+            s_lastSec = lt.tm_sec;
+            g_clockOnScreen = true;
+        }
+        return;
+    }
+    if (g_clockOnScreen) {  // leaving clock mode: wipe the full-screen clock before the face band takes over
+        g_tft.fillScreen(TFT_BLACK);
+        g_clockOnScreen = false;
+    }
     g_faceSprite.fillScreen(TFT_BLACK);
 
     const uint16_t cyanColor  = g_tft.color565(0, 225, 255);
