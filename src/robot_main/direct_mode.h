@@ -180,6 +180,7 @@ static void directSpeakWifiStrengthWarning(uint8_t rating) {
     if (rating > 5) rating = 5;
     Serial.printf("[WIFI] Poor internet strength (%u/5) -> speaking offline warning\n", rating);
     ESP_ERROR_CHECK(i2s_set_clk(AMP_I2S_PORT, VOICE_CUE_SAMPLE_RATE, I2S_BITS_PER_SAMPLE_16BIT, I2S_CHANNEL_STEREO));
+    g_noInternetFace = true;
     g_activeExpression = EXPR_SAD;
     RobotVoiceI2SSink speaker(g_prebufPsram, PREBUFFER_BYTES);
     speaker.reset();
@@ -187,6 +188,7 @@ static void directSpeakWifiStrengthWarning(uint8_t rating) {
     streamProgmemToSink(speaker, kCueDigitsPcm[rating], kCueDigitsSamples[rating]);
     streamProgmemToSink(speaker, kCueWifiSuffixPcm, VOICE_CUE_WIFI_SUFFIX_SAMPLES);
     speaker.flushRemaining();
+    g_noInternetFace = false;
     g_activeExpression = EXPR_NEUTRAL;
     g_robotState = STATE_IDLE;
     flushMicAfterPlayback();
@@ -824,12 +826,14 @@ static void directShowError(const char* stage) {
 static void directFailWithCue(const char* stage, bool networkFailure) {
     Serial.printf("[DIRECT] Turn aborted at %s stage (no retry) | spoken cue: %s | Free Heap: %u\n",
                   stage, networkFailure ? "internet-not-responding" : "something-went-wrong", ESP.getFreeHeap());
+    g_noInternetFace = networkFailure;
     g_robotState = STATE_ERROR;
     if (networkFailure) {
         directPlayProgmemCue(kCueNetfailPcm, VOICE_CUE_NETFAIL_SAMPLES, VOICE_CUE_SAMPLE_RATE, EXPR_SAD, STATE_ERROR);
     } else {
         directPlayProgmemCue(kCueGenerrPcm, VOICE_CUE_GENERR_SAMPLES, VOICE_CUE_SAMPLE_RATE, EXPR_SAD, STATE_ERROR);
     }
+    g_noInternetFace = false;
     flushMicAfterPlayback();
     g_robotState = STATE_IDLE;
 }

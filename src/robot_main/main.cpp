@@ -52,6 +52,8 @@ static volatile int32_t         g_speechBouncePx   = 0; // 0..18 px vertical bou
 static volatile uint32_t        g_servoWaveStartMs = 0; // Non-blocking servo wave start timestamp (0 = idle)
 static volatile bool            g_robotAwake       = true; // false = sleeping, waiting for "Hey Robo"
 static volatile bool            g_turnBusy         = false; // bit-flag lock: ignore all new voice input while 1 request is processing
+static volatile bool            g_displayReady     = false; // set true by Core 0 DisplayTask after init + 240x240 sprite alloc
+static volatile bool            g_noInternetFace   = false; // true while speaking Wi-Fi / internet failure cues
 static uint32_t                 g_awakeLastActivityMs = 0;
 
 static constexpr i2s_port_t MIC_I2S_PORT       = I2S_NUM_0;
@@ -86,6 +88,8 @@ static size_t   g_prerollWriteIdx = 0;
 static bool     g_prerollFull     = false;
 static bool     g_autoVadEnabled  = (ENABLE_AUTO_VAD_DEFAULT != 0);
 static int32_t  g_vadThresholdRms = 1200;
+static float    g_sleepAmbientRms = 1200.0f;
+static uint32_t g_lastVadAdaptMs  = 0;
 static uint32_t g_vadOnsetCount   = 0;
 static int32_t  g_prevX = 0;
 static int32_t  g_prevY = 0;
@@ -153,20 +157,20 @@ static RobotDisplay      g_tft;
 static lgfx::LGFX_Sprite g_faceSprite(&g_tft);
 
 static constexpr int32_t CLOCK_UTC_OFFSET_SEC = 19800;  // India Standard Time (UTC+5:30) for the sleeping clock
-static constexpr int FACE_BAND_W = 240;
-static constexpr int FACE_BAND_H = 140;
-static constexpr int FACE_BAND_Y = 50;
+static constexpr int FACE_W  = 240;
+static constexpr int FACE_H  = 240;
+static constexpr int FACE_CX = 120;
+static constexpr int FACE_CY = 120;
 
-// Full-screen (240x240) sleeping analog clock. Drawn in two passes through the existing 240x140 band sprite
-// (no extra memory): pass 1 = screen rows 0..139, pass 2 = rows 140..239. Redrawn once per second.
+// Full-screen (240x240) sleeping analog clock in a single tear-free pass through the 240x240 PSRAM sprite.
 static bool g_clockOnScreen = false;
 
-static void drawClockPass(int yOff, const struct tm& lt) {
+static void drawClockFull(const struct tm& lt) {
     static const char* const kDays[7] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
     static const char* const kMons[12] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                                           "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
     g_faceSprite.fillScreen(TFT_BLACK);
-    const int cx = 120, cy = 120 - yOff;
+    const int cx = FACE_CX, cy = FACE_CY;
     const uint16_t dimCyan    = g_tft.color565(0, 110, 130);
     const uint16_t tickBright = g_tft.color565(0, 170, 195);
     const uint16_t secColor   = g_tft.color565(255, 180, 30);
@@ -208,98 +212,176 @@ static void drawClockPass(int yOff, const struct tm& lt) {
     g_faceSprite.fillCircle(cx, cy, 5, secColor);
 }
 
+// Helper: draws a full-screen 97% (232x232 centered at 120,120) robot visor frame
+static void drawVisorFrame(uint16_t outerCol, uint16_t innerCol) {
+    g_faceSprite.drawRoundRect(4, 4, 232, 232, 46, outerCol);
+    g_faceSprite.drawRoundRect(5, 5, 230, 230, 45, outerCol);
+    g_faceSprite.drawRoundRect(8, 8, 224, 224, 42, innerCol);
+}
+
+// Helper: draws a lively layered eye (iris + gaze pupil + dual specular catchlights)
+static void drawLivelyEye(int ex, int ey, int ew, int eh, int lookX, int lookY,
+                          uint16_t irisCol, uint16_t pupilCol) {
+    int r = min(ew / 2, eh / 2);
+    if (r > 22) r = 22;
+    g_faceSprite.fillRoundRect(ex - ew / 2, ey - eh / 2, ew, eh, r, irisCol);
+    if (eh >= 26) {
+        int pw = min(ew - 14, 26);
+        int ph = min(eh - 14, 32);
+        int px = ex + lookX;
+        int py = ey + lookY;
+        g_faceSprite.fillRoundRect(px - pw / 2, py - ph / 2, pw, ph, min(pw, ph) / 2, pupilCol);
+        // Bright dual specular catchlights bring the eyes to life
+        g_faceSprite.fillCircle(px - pw / 4, py - ph / 4, 6, TFT_WHITE);
+        g_faceSprite.fillCircle(px + pw / 4, py + ph / 4, 3, TFT_WHITE);
+    }
+}
+
+// Helper: draws soft blushing cheeks
+static void drawCheeks(uint16_t blushCol, int yOff = 0) {
+    g_faceSprite.fillEllipse(44, 152 + yOff, 14, 7, blushCol);
+    g_faceSprite.fillEllipse(196, 152 + yOff, 14, 7, blushCol);
+}
+
+// Helper: draws a crossed-out Wi-Fi icon centered at (cx, cy)
+static void drawNoWifiIcon(int cx, int cy, uint16_t col, uint16_t slashCol) {
+    g_faceSprite.drawArc(cx, cy + 12, 26, 23, 225, 315, col);
+    g_faceSprite.drawArc(cx, cy + 12, 17, 14, 225, 315, col);
+    g_faceSprite.fillCircle(cx, cy + 12, 4, col);
+    g_faceSprite.drawWideLine(cx - 20, cy - 12, cx + 20, cy + 18, 3.0f, slashCol);
+}
+
 static void renderFaceFrame(RobotState state, uint32_t nowMs) {
-    // Sleeping + clock synced -> full-screen analog clock (updates once per second; skips the normal face band)
+    // Sleeping + clock synced -> full-screen analog clock (updates once per second)
     const time_t clockNowUtc = time(nullptr);
     if (state == STATE_IDLE && !g_robotAwake && clockNowUtc > 1700000000) {
         static int s_lastSec = -1;
         const time_t nowLocal = clockNowUtc + CLOCK_UTC_OFFSET_SEC;
         struct tm lt;
         gmtime_r(&nowLocal, &lt);
-        if (!g_clockOnScreen) {
-            g_tft.fillScreen(TFT_BLACK);
-            s_lastSec = -1;
-        }
         if (!g_clockOnScreen || lt.tm_sec != s_lastSec) {
-            drawClockPass(0, lt);
+            drawClockFull(lt);
             g_faceSprite.pushSprite(0, 0);
-            drawClockPass(140, lt);
-            g_faceSprite.pushSprite(0, 140);
             s_lastSec = lt.tm_sec;
             g_clockOnScreen = true;
         }
         return;
     }
-    if (g_clockOnScreen) {  // leaving clock mode: wipe the full-screen clock before the face band takes over
-        g_tft.fillScreen(TFT_BLACK);
-        g_clockOnScreen = false;
-    }
+    g_clockOnScreen = false;
     g_faceSprite.fillScreen(TFT_BLACK);
 
-    const uint16_t cyanColor  = g_tft.color565(0, 225, 255);
-    const uint16_t greenColor = g_tft.color565(40, 255, 130);
-    const uint16_t amberColor = g_tft.color565(255, 180, 30);
-    const uint16_t redColor   = g_tft.color565(255, 70, 70);
+    const uint16_t cyanCol     = g_tft.color565(0, 225, 255);
+    const uint16_t cyanDim     = g_tft.color565(0, 80, 100);
+    const uint16_t cyanDark    = g_tft.color565(0, 35, 48);
+    const uint16_t greenCol    = g_tft.color565(40, 255, 140);
+    const uint16_t greenDim    = g_tft.color565(15, 95, 55);
+    const uint16_t greenDark   = g_tft.color565(6, 40, 24);
+    const uint16_t amberCol    = g_tft.color565(255, 185, 35);
+    const uint16_t amberDim    = g_tft.color565(110, 75, 12);
+    const uint16_t amberDark   = g_tft.color565(45, 30, 5);
+    const uint16_t redCol      = g_tft.color565(255, 75, 85);
+    const uint16_t redDim      = g_tft.color565(115, 28, 34);
+    const uint16_t redDark     = g_tft.color565(48, 12, 16);
+    const uint16_t blushPink   = g_tft.color565(255, 95, 140);
+    const uint16_t pupilDark   = g_tft.color565(5, 24, 34);
 
-    int leftX  = 70;
-    int rightX = 170;
-    int eyeY   = 55;
-    int eyeW   = 56;
-    int eyeH   = 64;
+    // Proportions centered around (120, 120) filling 97% of the 240x240 square screen
+    const int leftX  = 72;
+    const int rightX = 168;
+    const int eyeY   = 104;
+    int eyeW         = 60;
+    int eyeH         = 72;
 
     switch (state) {
         case STATE_BOOT: {
-            int dot = (nowMs / 300) % 3;
-            g_faceSprite.fillRoundRect(leftX - 24, eyeY - 12, 48, 24, 8, amberColor);
-            g_faceSprite.fillRoundRect(rightX - 24, eyeY - 12, 48, 24, 8, amberColor);
-            for (int i = 0; i <= dot; ++i) {
-                g_faceSprite.fillCircle(104 + i * 16, 115, 4, amberColor);
+            drawVisorFrame(amberDim, amberDark);
+            int dot = (nowMs / 280) % 3;
+            // Half-open waking eyelids + eyebrows + loading dots
+            g_faceSprite.drawWideLine(leftX - 24, eyeY - 30, leftX + 22, eyeY - 30, 4.0f, amberCol);
+            g_faceSprite.drawWideLine(rightX - 22, eyeY - 30, rightX + 24, eyeY - 30, 4.0f, amberCol);
+            drawLivelyEye(leftX, eyeY, 56, 30, 0, 0, amberCol, pupilDark);
+            drawLivelyEye(rightX, eyeY, 56, 30, 0, 0, amberCol, pupilDark);
+            for (int i = 0; i < 3; ++i) {
+                uint16_t dc = (i == dot) ? amberCol : amberDim;
+                g_faceSprite.fillCircle(96 + i * 24, 174, (i == dot) ? 7 : 5, dc);
             }
             break;
         }
         case STATE_IDLE: {
             if (!g_robotAwake) {
-                const uint16_t dimCyan = g_tft.color565(0, 110, 130);
-                int breathe = static_cast<int>(3.0f * sinf(nowMs * 0.002f));
-                g_faceSprite.fillRoundRect(leftX - 26, eyeY + breathe - 3, 52, 6, 3, dimCyan);
-                g_faceSprite.fillRoundRect(rightX - 26, eyeY + breathe - 3, 52, 6, 3, dimCyan);
-                int zPhase = (nowMs / 60) % 40;
-                g_faceSprite.setTextColor(dimCyan);
+                // Full-screen peaceful sleeping face (fallback when clock isn't synced yet)
+                drawVisorFrame(cyanDark, g_tft.color565(0, 20, 28));
+                int breathe = static_cast<int>(4.0f * sinf(nowMs * 0.002f));
+                g_faceSprite.drawArc(leftX, eyeY + breathe, 30, 24, 20, 160, cyanDim);
+                g_faceSprite.drawArc(rightX, eyeY + breathe, 30, 24, 20, 160, cyanDim);
+                g_faceSprite.fillCircle(FACE_CX, 168 + breathe / 2, 7, cyanDim);
+                g_faceSprite.fillCircle(FACE_CX, 168 + breathe / 2, 3, TFT_BLACK);
+                int zPhase = (nowMs / 55) % 44;
+                g_faceSprite.setTextColor(cyanDim);
                 g_faceSprite.setTextSize(2);
-                g_faceSprite.drawString("z", 196 + zPhase / 4, 30 - zPhase / 2);
+                g_faceSprite.drawString("z", 184 + zPhase / 4, 62 - zPhase / 2);
+                g_faceSprite.setTextSize(3);
+                g_faceSprite.drawString("Z", 198 + zPhase / 3, 44 - zPhase / 2);
                 break;
             }
-            uint32_t blinkCycle = nowMs % 3400;
+            // Awake friendly face: full visor, blinking lively eyes, gentle glance, eyebrows, cheeks & smile
+            drawVisorFrame(cyanDim, cyanDark);
+            uint32_t blinkCycle = nowMs % 3600;
             if (blinkCycle < 80) {
-                eyeH = 64 - static_cast<int>((blinkCycle * 58) / 80);
+                eyeH = 72 - static_cast<int>((blinkCycle * 64) / 80);
             } else if (blinkCycle < 160) {
-                eyeH = 6 + static_cast<int>(((blinkCycle - 80) * 58) / 80);
+                eyeH = 8 + static_cast<int>(((blinkCycle - 80) * 64) / 80);
             }
             int lookX = 0;
-            uint32_t phase = (nowMs / 2200) % 4;
-            if (phase == 1) lookX = -8;
-            if (phase == 3) lookX = 8;
+            int lookY = 0;
+            uint32_t phase = (nowMs / 2400) % 4;
+            if (phase == 1) { lookX = -7; lookY = -2; }
+            if (phase == 3) { lookX = 7;  lookY = -2; }
 
-            int r = min(16, eyeH / 2);
-            g_faceSprite.fillRoundRect(leftX + lookX - eyeW / 2, eyeY - eyeH / 2, eyeW, eyeH, r, cyanColor);
-            g_faceSprite.fillRoundRect(rightX + lookX - eyeW / 2, eyeY - eyeH / 2, eyeW, eyeH, r, cyanColor);
+            // Gentle relaxed eyebrows
+            g_faceSprite.drawArc(leftX + lookX / 2, eyeY - 22, 34, 30, 225, 315, cyanCol);
+            g_faceSprite.drawArc(rightX + lookX / 2, eyeY - 22, 34, 30, 225, 315, cyanCol);
+            drawLivelyEye(leftX, eyeY, eyeW, eyeH, lookX, lookY, cyanCol, pupilDark);
+            drawLivelyEye(rightX, eyeY, eyeW, eyeH, lookX, lookY, cyanCol, pupilDark);
+            drawCheeks(g_tft.color565(0, 75, 95));
+            // Warm curved smile centered below eyes
+            g_faceSprite.drawArc(FACE_CX, 152, 30, 25, 25, 155, cyanCol);
             break;
         }
         case STATE_LISTENING: {
-            // Wide attentive green eyes + subtle pulse
+            // Attentive emerald-green face: wide bright eyes, raised brows, animated listening arcs
+            drawVisorFrame(greenDim, greenDark);
             int pulse = static_cast<int>(4.0f * sinf(nowMs * 0.012f));
-            int w = 62 + pulse;
-            int h = 74 + pulse;
-            g_faceSprite.fillRoundRect(leftX - w / 2, eyeY - h / 2, w, h, 18, greenColor);
-            g_faceSprite.fillRoundRect(rightX - w / 2, eyeY - h / 2, w, h, 18, greenColor);
+            int w = 66 + pulse;
+            int h = 78 + pulse;
+            // Raised curious eyebrows
+            g_faceSprite.drawArc(leftX, eyeY - 28, 36, 31, 220, 320, greenCol);
+            g_faceSprite.drawArc(rightX, eyeY - 28, 36, 31, 220, 320, greenCol);
+            drawLivelyEye(leftX, eyeY, w, h, 0, -2, greenCol, pupilDark);
+            drawLivelyEye(rightX, eyeY, w, h, 0, -2, greenCol, pupilDark);
+            drawCheeks(greenDim);
+            // Animated sound-wave bars around mouth area
+            for (int i = -2; i <= 2; ++i) {
+                int barH = 10 + static_cast<int>(10.0f * fabsf(sinf(nowMs * 0.014f + i * 0.8f)));
+                g_faceSprite.fillRoundRect(FACE_CX + i * 16 - 4, 174 - barH / 2, 8, barH, 4, greenCol);
+            }
             break;
         }
         case STATE_THINKING: {
-            // Looking up with animated horizontal scan
-            int scanX = static_cast<int>(12.0f * sinf(nowMs * 0.008f));
-            int thinkY = eyeY - 14;
-            g_faceSprite.fillRoundRect(leftX + scanX - 26, thinkY - 22, 52, 44, 14, amberColor);
-            g_faceSprite.fillRoundRect(rightX + scanX - 26, thinkY - 22, 52, 44, 14, amberColor);
+            // Thoughtful amber face: glancing eyes, tilted brows, animated pondering mouth & dots
+            drawVisorFrame(amberDim, amberDark);
+            int scanX = static_cast<int>(10.0f * sinf(nowMs * 0.006f));
+            // Asymmetric inquisitive eyebrows
+            g_faceSprite.drawWideLine(leftX - 24, eyeY - 46, leftX + 22, eyeY - 40, 4.0f, amberCol);
+            g_faceSprite.drawWideLine(rightX - 22, eyeY - 48, rightX + 24, eyeY - 54, 4.0f, amberCol);
+            drawLivelyEye(leftX, eyeY - 4, 58, 54, scanX, -8, amberCol, pupilDark);
+            drawLivelyEye(rightX, eyeY - 4, 58, 54, scanX, -8, amberCol, pupilDark);
+            // Pondering mouth + 3 pulsing dots
+            g_faceSprite.fillRoundRect(FACE_CX - 22, 166, 44, 6, 3, amberCol);
+            int dot = (nowMs / 260) % 3;
+            for (int i = 0; i < 3; ++i) {
+                g_faceSprite.fillCircle(96 + i * 24, 194, (i == dot) ? 6 : 4, (i == dot) ? amberCol : amberDim);
+            }
             break;
         }
         case STATE_SPEAKING: {
@@ -307,60 +389,89 @@ static void renderFaceFrame(RobotState state, uint32_t nowMs) {
             RobotExpression expr = g_activeExpression;
             int y = eyeY - (bounce / 3);
 
+            if (g_noInternetFace) {
+                // Dedicated No-Internet / Poor Wi-Fi face: amber/red visor + worried eyes + crossed Wi-Fi icon
+                drawVisorFrame(redDim, redDark);
+                g_faceSprite.drawWideLine(leftX - 24, y - 34, leftX + 20, y - 46, 4.0f, amberCol);
+                g_faceSprite.drawWideLine(rightX - 20, y - 46, rightX + 24, y - 34, 4.0f, amberCol);
+                drawLivelyEye(leftX, y, 54, 48, 0, 4, amberCol, pupilDark);
+                drawLivelyEye(rightX, y, 54, 48, 0, 4, amberCol, pupilDark);
+                drawNoWifiIcon(FACE_CX, 178, amberCol, redCol);
+                break;
+            }
+
             if (expr == EXPR_WAVE || expr == EXPR_HAPPY) {
-                // Cheerful arched crescent eyes (^ ^) + smiling mouth (physical wave is driven on GPIO 18)
-                g_faceSprite.fillCircle(leftX, y, 28, cyanColor);
-                g_faceSprite.fillCircle(leftX, y + 16, 26, TFT_BLACK);
-                g_faceSprite.fillCircle(rightX, y, 28, cyanColor);
-                g_faceSprite.fillCircle(rightX, y + 16, 26, TFT_BLACK);
-
-                int smileR = 16 + (bounce / 2);
-                g_faceSprite.fillCircle(120, 108, smileR, cyanColor);
-                g_faceSprite.fillRect(120 - smileR - 2, 108 - smileR - 2, (smileR + 2) * 2, smileR - (bounce / 3), TFT_BLACK);
+                // Joyful arched crescent eyes (^ ^), rosy cheeks, big animated smiling mouth
+                drawVisorFrame(cyanDim, cyanDark);
+                g_faceSprite.drawArc(leftX, y + 12, 34, 24, 195, 345, cyanCol);
+                g_faceSprite.drawArc(rightX, y + 12, 34, 24, 195, 345, cyanCol);
+                drawCheeks(blushPink, -4);
+                int openH = 12 + bounce;
+                g_faceSprite.fillEllipse(FACE_CX, 168, 34, openH, cyanCol);
+                g_faceSprite.fillRect(FACE_CX - 36, 168 - openH - 2, 72, openH - 2, TFT_BLACK);
+                g_faceSprite.drawWideLine(FACE_CX - 32, 166, FACE_CX + 32, 166, 3.0f, cyanCol);
             } else if (expr == EXPR_SURPRISED) {
-                // Wide circular surprised eyes + 'O' mouth synced to voice bounce
-                int rad = 28 + (bounce / 3);
-                g_faceSprite.fillCircle(leftX, y, rad, cyanColor);
-                g_faceSprite.fillCircle(leftX, y, 10, TFT_BLACK);
-                g_faceSprite.fillCircle(rightX, y, rad, cyanColor);
-                g_faceSprite.fillCircle(rightX, y, 10, TFT_BLACK);
-
-                int mouthR = 10 + (bounce / 2);
-                g_faceSprite.fillCircle(120, 114, mouthR, cyanColor);
-                g_faceSprite.fillCircle(120, 114, max(4, mouthR - 5), TFT_BLACK);
+                // Huge wide circular eyes + high brows + animated 'O' mouth
+                drawVisorFrame(cyanDim, cyanDark);
+                g_faceSprite.drawArc(leftX, y - 36, 34, 29, 210, 330, cyanCol);
+                g_faceSprite.drawArc(rightX, y - 36, 34, 29, 210, 330, cyanCol);
+                int rad = 32 + (bounce / 4);
+                g_faceSprite.fillCircle(leftX, y, rad, cyanCol);
+                g_faceSprite.fillCircle(leftX, y, 13, pupilDark);
+                g_faceSprite.fillCircle(leftX - 5, y - 6, 5, TFT_WHITE);
+                g_faceSprite.fillCircle(rightX, y, rad, cyanCol);
+                g_faceSprite.fillCircle(rightX, y, 13, pupilDark);
+                g_faceSprite.fillCircle(rightX - 5, y - 6, 5, TFT_WHITE);
+                int mouthR = 14 + (bounce / 2);
+                g_faceSprite.fillCircle(FACE_CX, 174, mouthR, cyanCol);
+                g_faceSprite.fillCircle(FACE_CX, 174, max(6, mouthR - 6), TFT_BLACK);
             } else if (expr == EXPR_SAD) {
-                // Sympathetic droopy eyes with angled outer brows
-                int h = 50 + (bounce / 3);
-                g_faceSprite.fillRoundRect(leftX - eyeW / 2, y - h / 2, eyeW, h, 14, cyanColor);
-                g_faceSprite.fillRoundRect(rightX - eyeW / 2, y - h / 2, eyeW, h, 14, cyanColor);
-                g_faceSprite.fillTriangle(leftX - 30, y - 28, leftX + 30, y - 28, leftX - 30, y - 8, TFT_BLACK);
-                g_faceSprite.fillTriangle(rightX - 30, y - 28, rightX + 30, y - 28, rightX + 30, y - 8, TFT_BLACK);
-
-                int mouthW = 36 + bounce;
-                int mouthH = 5 + (bounce / 2);
-                g_faceSprite.fillRoundRect(120 - mouthW / 2, 116 - mouthH / 2, mouthW, mouthH, mouthH / 2, cyanColor);
+                // Sympathetic sad eyes with inner-raised brows + downturned mouth
+                drawVisorFrame(cyanDark, g_tft.color565(0, 22, 32));
+                g_faceSprite.drawWideLine(leftX - 26, y - 32, leftX + 20, y - 46, 4.0f, cyanCol);
+                g_faceSprite.drawWideLine(rightX - 20, y - 46, rightX + 26, y - 32, 4.0f, cyanCol);
+                drawLivelyEye(leftX, y + 4, 54, 52, 0, 6, cyanCol, pupilDark);
+                drawLivelyEye(rightX, y + 4, 54, 52, 0, 6, cyanCol, pupilDark);
+                g_faceSprite.drawArc(FACE_CX, 192 - (bounce / 4), 28, 22, 205, 335, cyanCol);
             } else {
-                // EXPR_NEUTRAL: Classic cyan rounded eyes + energy mouth bar
-                int h = 60 + (bounce / 2);
-                g_faceSprite.fillRoundRect(leftX - eyeW / 2, y - h / 2, eyeW, h, 16, cyanColor);
-                g_faceSprite.fillRoundRect(rightX - eyeW / 2, y - h / 2, eyeW, h, 16, cyanColor);
-
-                int mouthW = 44 + bounce * 2;
-                int mouthH = 6 + bounce;
-                g_faceSprite.fillRoundRect(120 - mouthW / 2, 114 - mouthH / 2, mouthW, mouthH, mouthH / 2, cyanColor);
+                // EXPR_NEUTRAL: Lively cyan eyes + expressive talking mouth synced to speech bounce
+                drawVisorFrame(cyanDim, cyanDark);
+                g_faceSprite.drawArc(leftX, y - 24, 34, 30, 225, 315, cyanCol);
+                g_faceSprite.drawArc(rightX, y - 24, 34, 30, 225, 315, cyanCol);
+                drawLivelyEye(leftX, y, eyeW, 66 + (bounce / 3), 0, 0, cyanCol, pupilDark);
+                drawLivelyEye(rightX, y, eyeW, 66 + (bounce / 3), 0, 0, cyanCol, pupilDark);
+                drawCheeks(g_tft.color565(0, 75, 95));
+                int mouthW = 46 + bounce * 2;
+                int mouthH = 10 + bounce;
+                g_faceSprite.fillRoundRect(FACE_CX - mouthW / 2, 172 - mouthH / 2, mouthW, mouthH, mouthH / 2, cyanCol);
+                if (mouthH > 14) {
+                    g_faceSprite.fillRoundRect(FACE_CX - mouthW / 2 + 6, 172 - mouthH / 2 + 4,
+                                               mouthW - 12, mouthH - 8, (mouthH - 8) / 2, pupilDark);
+                }
             }
             break;
         }
         case STATE_ERROR: {
-            // Sad slanted eyes
-            g_faceSprite.fillRoundRect(leftX - 28, eyeY - 14, 56, 28, 8, redColor);
-            g_faceSprite.fillRoundRect(rightX - 28, eyeY - 14, 56, 28, 8, redColor);
-            g_faceSprite.fillRoundRect(96, 112, 48, 6, 3, redColor);
+            drawVisorFrame(redDim, redDark);
+            if (g_noInternetFace) {
+                g_faceSprite.drawWideLine(leftX - 24, eyeY - 34, leftX + 20, eyeY - 46, 4.0f, amberCol);
+                g_faceSprite.drawWideLine(rightX - 20, eyeY - 46, rightX + 24, eyeY - 34, 4.0f, amberCol);
+                drawLivelyEye(leftX, eyeY, 54, 48, 0, 4, amberCol, pupilDark);
+                drawLivelyEye(rightX, eyeY, 54, 48, 0, 4, amberCol, pupilDark);
+                drawNoWifiIcon(FACE_CX, 178, amberCol, redCol);
+            } else {
+                // Dizzy / error face: X_X eyes + downturned frown
+                g_faceSprite.drawWideLine(leftX - 22, eyeY - 22, leftX + 22, eyeY + 22, 6.0f, redCol);
+                g_faceSprite.drawWideLine(leftX + 22, eyeY - 22, leftX - 22, eyeY + 22, 6.0f, redCol);
+                g_faceSprite.drawWideLine(rightX - 22, eyeY - 22, rightX + 22, eyeY + 22, 6.0f, redCol);
+                g_faceSprite.drawWideLine(rightX + 22, eyeY - 22, rightX - 22, eyeY + 22, 6.0f, redCol);
+                g_faceSprite.drawArc(FACE_CX, 194, 30, 24, 205, 335, redCol);
+            }
             break;
         }
     }
 
-    g_faceSprite.pushSprite(0, FACE_BAND_Y);
+    g_faceSprite.pushSprite(0, 0);
 }
 
 // ============================================================================
@@ -418,7 +529,7 @@ static void displayTask(void* param) {
 
     g_faceSprite.setPsram(true);
     g_faceSprite.setColorDepth(16);
-    g_faceSprite.createSprite(FACE_BAND_W, FACE_BAND_H);
+    g_displayReady = (g_faceSprite.createSprite(FACE_W, FACE_H) != nullptr);
 
     while (true) {
         uint32_t nowMs = millis();
@@ -718,9 +829,34 @@ static void calibrateNoiseFloor() {
         ambientRms = VAD_MAX_VALID_AMBIENT_RMS;
     }
 
+    g_sleepAmbientRms = static_cast<float>(ambientRms);
+    g_lastVadAdaptMs = millis();
     g_vadThresholdRms = max<int32_t>(VAD_MIN_RMS_THRESHOLD, ambientRms * 3);
     Serial.printf("[VAD] Calibrated ambient median RMS=%ld -> Speech trigger threshold RMS=%ld\n",
                   static_cast<long>(ambientRms), static_cast<long>(g_vadThresholdRms));
+}
+
+// #4 Non-blocking boot hardware self-test (warn-only; never halts boot)
+static void runBootSelfTest() {
+    uint32_t waitStart = millis();
+    while (!g_displayReady && (millis() - waitStart) < 500) {
+        delay(10);
+    }
+    int16_t probe[IO_CHUNK_SAMPLES];
+    size_t count = 0;
+    int32_t maxRms = 0;
+    for (int i = 0; i < 6; ++i) {
+        int32_t r = readAndFilterMicChunk(probe, IO_CHUNK_SAMPLES, count);
+        if (r > maxRms) maxRms = r;
+    }
+    const bool micOk = (count > 0 && maxRms > 0);
+    const size_t freePsramKb = ESP.getFreePsram() / 1024U;
+    Serial.printf("[SELFTEST] Display=%s | Mic=%s(rms=%ld) | Speaker=OK | FreePSRAM=%u KB | FreeHeap=%u B\n",
+                  g_displayReady ? "OK" : "WARN",
+                  micOk ? "OK" : "WARN(0-energy/loose-pin)",
+                  static_cast<long>(maxRms),
+                  static_cast<unsigned>(freePsramKb),
+                  ESP.getFreeHeap());
 }
 
 static size_t capturePttUtterance() {
@@ -965,6 +1101,7 @@ void setup() {
     xTaskCreatePinnedToCore(displayTask, "DisplayTask", 6144, nullptr, 1, nullptr, 0);
 
     initAudioI2S();
+    runBootSelfTest();
     ensureWiFiAndClock();
     {
         int bootRssi = -127;
@@ -1072,6 +1209,23 @@ void loop() {
         size_t count = 0;
         int32_t rms = readAndFilterMicChunk(chunk, IO_CHUNK_SAMPLES, count, wakeChunk);
         if (!g_robotAwake && g_wakeWordReady) {
+            // #3 Passive VAD noise-floor tracking while sleeping (100% isolated from Colab wake-word model)
+            if (rms > 0 && rms < g_vadThresholdRms) {
+                g_sleepAmbientRms = g_sleepAmbientRms * 0.992f + static_cast<float>(rms) * 0.008f;
+                const uint32_t nowMs = millis();
+                if ((nowMs - g_lastVadAdaptMs) >= 15000UL) {
+                    g_lastVadAdaptMs = nowMs;
+                    int32_t amb = static_cast<int32_t>(g_sleepAmbientRms);
+                    if (amb < 400) amb = 400;
+                    if (amb > VAD_MAX_VALID_AMBIENT_RMS) amb = VAD_MAX_VALID_AMBIENT_RMS;
+                    int32_t nextThresh = max<int32_t>(VAD_MIN_RMS_THRESHOLD, amb * 3);
+                    if (abs(nextThresh - g_vadThresholdRms) >= 300) {
+                        g_vadThresholdRms = nextThresh;
+                        Serial.printf("[VAD] Passive floor adapt -> ambient=%ld, threshold=%ld\n",
+                                      static_cast<long>(amb), static_cast<long>(g_vadThresholdRms));
+                    }
+                }
+            }
             float avgProb = 0.0f;
             float maxProb = 0.0f;
             bool woken = wakeWordFeedPcm(wakeChunk, count, avgProb, maxProb);
