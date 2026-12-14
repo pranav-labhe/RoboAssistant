@@ -25,7 +25,7 @@ static constexpr size_t   WAKE_TENSOR_ARENA_BYTES  = 64 * 1024;
 static constexpr size_t   WAKE_VAR_ARENA_BYTES     = 2048;
 static constexpr int      WAKE_MAX_RESOURCE_VARS   = 20;
 static constexpr size_t   WAKE_SLIDING_WINDOW_LEN  = 5;
-static constexpr uint8_t  WAKE_PROB_CUTOFF_U8      = 179; // ~0.70 sliding avg across 5 x 30 ms steps
+static constexpr uint8_t  WAKE_PROB_CUTOFF_U8      = 242; // ~0.95 sliding avg across 5 x 30 ms steps (calibrated from step24k_hardneg ROC)
 static constexpr uint16_t WAKE_SETTLE_SLICES       = 35;  // ~1.05 s settle window after reset
 
 static bool                            g_wakeWordReady                         = false;
