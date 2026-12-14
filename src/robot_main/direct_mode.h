@@ -30,6 +30,7 @@ static constexpr size_t DIRECT_PCM_CAP          = (DIRECT_RESP_CAP / 4) * 3;    
 static constexpr uint32_t DIRECT_SESSION_IDLE_MS       = 10UL * 60UL * 1000UL;        // 10 min idle timeout
 static constexpr uint32_t DIRECT_SESSION_MAX_TURNS     = 12;                          // Bounded server-side chain
 static constexpr uint32_t DIRECT_TTS_QUOTA_COOLDOWN_MS = 2UL * 60UL * 1000UL;         // 2 min cooldown after all TTS models hit HTTP 429
+static constexpr uint32_t DIRECT_TLS_IDLE_CLOSE_MS     = 45UL * 1000UL;               // Close idle Gemini TLS socket after 45 s to avoid stale reuse
 
 static const char* const DIRECT_GEMINI_BASE      = "https://generativelanguage.googleapis.com/v1beta/models/";
 static const char* const DIRECT_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
@@ -65,6 +66,19 @@ static bool     g_ttsQuotaCooldownActive  = false;
 static uint32_t g_ttsQuotaCooldownUntilMs = 0;
 static String   g_ttsQuotaCooldownKey;
 static String   g_ttsQuotaCooldownModel;
+static WiFiClientSecure g_geminiTlsClient;
+static HTTPClient       g_geminiHttp;
+static bool             g_geminiTlsCaLoaded   = false;
+static uint32_t         g_geminiTlsLastUsedMs = 0;
+
+static void directCloseGeminiTls() {
+    g_geminiHttp.setReuse(false);
+    g_geminiHttp.end();
+    if (g_geminiTlsClient.connected()) {
+        g_geminiTlsClient.stop();
+    }
+    g_geminiTlsLastUsedMs = 0;
+}
 
 static bool directTtsQuotaCooldownActive(uint32_t& outRemainSec) {
     if (!g_ttsQuotaCooldownActive) return false;
@@ -90,6 +104,7 @@ static void directResetSession(const char* reason) {
     g_geminiTurnCount = 0;
     g_geminiLastTurnMs = 0;
     g_chitSessionId = "";
+    directCloseGeminiTls();
 }
 
 static bool directModeAllocate() {
@@ -130,6 +145,7 @@ public:
     const char* c_str() const { return reinterpret_cast<const char*>(_buf); }
     size_t length() const { return _len; }
     bool overflowed() const { return _overflow; }
+    void reset() { _len = 0; _overflow = false; _buf[0] = 0; }
 };
 
 static int g_lastDirectHttpStatus = 0;
@@ -178,9 +194,80 @@ static void directSpeakWifiStrengthWarning(uint8_t rating) {
 
 // One HTTPS (or HTTP for a LAN Chit URL) POST. Returns HTTP status, or a negative
 // HTTPClient error code (including stream failure / PSRAM overflow).
+// Reuses one persistent TLS connection for generativelanguage.googleapis.com (chat -> TTS)
+// to save ~1.8 s per call; only retries once on a fresh socket if a reused socket died before
+// any HTTP response (never retries on any HTTP status > 0, so quota/fallback logic is preserved).
 static int directPost(const String& url, const char* rootCaPem,
                       const char* authHeaderName, const String& authHeaderValue,
                       const uint8_t* body, size_t bodyLen, PsramCaptureSink& sink) {
+    const bool usePersistentGemini =
+        (rootCaPem == GOOGLE_API_ROOT_CA_PEM && url.startsWith("https://generativelanguage.googleapis.com/"));
+
+    if (usePersistentGemini) {
+        if (!g_geminiTlsCaLoaded) {
+            g_geminiTlsClient.setCACert(GOOGLE_API_ROOT_CA_PEM);
+            g_geminiTlsClient.setTimeout(30);
+            g_geminiTlsCaLoaded = true;
+        }
+        if (g_geminiTlsClient.connected() && (millis() - g_geminiTlsLastUsedMs) > DIRECT_TLS_IDLE_CLOSE_MS) {
+            directCloseGeminiTls();
+        }
+
+        int status = HTTPC_ERROR_CONNECTION_REFUSED;
+        uint32_t tPostStart = 0;
+        uint32_t tPostDone = 0;
+        bool wasReused = false;
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            wasReused = g_geminiTlsClient.connected();
+            g_geminiHttp.setReuse(true);
+            g_geminiHttp.setConnectTimeout(10000);
+            g_geminiHttp.setTimeout(30000);
+            if (!g_geminiHttp.begin(g_geminiTlsClient, url)) {
+                directCloseGeminiTls();
+                status = HTTPC_ERROR_CONNECTION_REFUSED;
+                if (wasReused && attempt == 0) { sink.reset(); continue; }
+                break;
+            }
+            g_geminiHttp.addHeader("Content-Type", "application/json");
+            g_geminiHttp.addHeader(authHeaderName, authHeaderValue);
+            tPostStart = millis();
+
+            status = g_geminiHttp.POST(const_cast<uint8_t*>(body), bodyLen);
+            tPostDone = millis();
+            if (status < 0 && wasReused && attempt == 0) {
+                // Stale keep-alive socket dropped before HTTP response -> 0 quota spent; retry once fresh
+                Serial.printf("[DIRECT] Reused TLS socket closed (%d) -> reopening fresh\n", status);
+                directCloseGeminiTls();
+                sink.reset();
+                continue;
+            }
+            if (status > 0) {
+                int streamed = g_geminiHttp.writeToStream(&sink);
+                if (streamed < 0 || sink.overflowed()) {
+                    Serial.printf("[DIRECT] Response stream failed (%d, overflow=%d, %u bytes)\n",
+                                  streamed, sink.overflowed() ? 1 : 0, static_cast<unsigned>(sink.length()));
+                    status = (streamed < 0) ? streamed : HTTPC_ERROR_STREAM_WRITE;
+                    directCloseGeminiTls();
+                } else {
+                    g_geminiTlsLastUsedMs = millis();
+                    g_geminiHttp.end(); // with setReuse(true), keeps underlying TLS socket open
+                }
+            } else {
+                directCloseGeminiTls();
+            }
+            break;
+        }
+
+        Serial.printf("[TIMING] %.48s | tls=%s | req=%u B | POST=%lu ms | download=%lu ms (%u B) | HTTP %d\n",
+                      url.c_str(), wasReused ? "reused" : "fresh", static_cast<unsigned>(bodyLen),
+                      static_cast<unsigned long>(tPostDone - tPostStart),
+                      static_cast<unsigned long>(millis() - tPostDone),
+                      static_cast<unsigned>(sink.length()), status);
+        g_lastDirectHttpStatus = status;
+        return status;
+    }
+
     HTTPClient http;
     WiFiClient plainClient;
     WiFiClientSecure tlsClient;
@@ -210,9 +297,7 @@ static int directPost(const String& url, const char* rootCaPem,
         }
     }
     http.end();
-    // Measurement only (no behaviour change): POST = TCP+TLS connect + upload + server think until response headers;
-    // download = response body streamed into PSRAM.
-    Serial.printf("[TIMING] %.48s | req=%u B | POST(connect+TLS+upload+server)=%lu ms | download=%lu ms (%u B) | HTTP %d\n",
+    Serial.printf("[TIMING] %.48s | tls=fresh | req=%u B | POST=%lu ms | download=%lu ms (%u B) | HTTP %d\n",
                   url.c_str(), static_cast<unsigned>(bodyLen),
                   static_cast<unsigned long>(tPostDone - tPostStart),
                   static_cast<unsigned long>(millis() - tPostDone),
