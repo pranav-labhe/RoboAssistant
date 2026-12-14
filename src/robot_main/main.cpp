@@ -156,11 +156,15 @@ public:
 static RobotDisplay      g_tft;
 static lgfx::LGFX_Sprite g_faceSprite(&g_tft);
 
+#include "face_sprites.h"
+
 static constexpr int32_t CLOCK_UTC_OFFSET_SEC = 19800;  // India Standard Time (UTC+5:30) for the sleeping clock
 static constexpr int FACE_W  = 240;
 static constexpr int FACE_H  = 240;
 static constexpr int FACE_CX = 120;
 static constexpr int FACE_CY = 120;
+static constexpr size_t FACE_FRAME_BYTES = static_cast<size_t>(FACE_W) * FACE_H * sizeof(uint16_t);
+static uint8_t* g_faceFramesPsram[FACE_FRAME_COUNT] = {};
 
 // Full-screen (240x240) sleeping analog clock in a single tear-free pass through the 240x240 PSRAM sprite.
 static bool g_clockOnScreen = false;
@@ -212,69 +216,27 @@ static void drawClockFull(const struct tm& lt) {
     g_faceSprite.fillCircle(cx, cy, 5, secColor);
 }
 
-// Helper: draws a sleek 97% (232x232 centered at 120,120) glowing glass robot visor with top-left sheen
-static void drawVisorFrame(uint16_t bgCol, uint16_t outerCol, uint16_t midCol, uint16_t innerCol) {
-    g_faceSprite.fillRoundRect(4, 4, 232, 232, 48, bgCol);
-    g_faceSprite.drawRoundRect(4, 4, 232, 232, 48, outerCol);
-    g_faceSprite.drawRoundRect(5, 5, 230, 230, 47, midCol);
-    g_faceSprite.drawRoundRect(7, 7, 226, 226, 45, innerCol);
-    // Subtle curved glass reflection sheen at top-left of visor
-    g_faceSprite.drawArc(54, 54, 40, 38, 195, 255, innerCol);
-    g_faceSprite.drawWideLine(56, 15, 112, 15, 2.0f, innerCol);
+// Helper: draws a compact crossed-out Wi-Fi badge centered at (cx, cy)
+static void drawNoWifiBadge(int cx, int cy) {
+    const uint16_t badgeBg = g_tft.color565(28, 10, 12);
+    const uint16_t amber   = g_tft.color565(255, 195, 45);
+    const uint16_t red     = g_tft.color565(255, 70, 80);
+    g_faceSprite.fillCircle(cx, cy, 24, badgeBg);
+    g_faceSprite.drawCircle(cx, cy, 24, red);
+    g_faceSprite.drawArc(cx, cy + 8, 17, 14, 222, 318, amber);
+    g_faceSprite.drawArc(cx, cy + 8, 10, 7, 222, 318, amber);
+    g_faceSprite.fillCircle(cx, cy + 8, 3, amber);
+    g_faceSprite.drawWideLine(cx - 14, cy - 10, cx + 14, cy + 12, 3.0f, red);
 }
 
-// Helper: draws a 3-layer glossy neon eye (outer glow halo + vibrant iris + gaze pupil + dual white catchlights)
-static void drawLivelyEye(int ex, int ey, int ew, int eh, int lookX, int lookY,
-                          uint16_t glowCol, uint16_t irisCol, uint16_t pupilCol) {
-    int gr = min((ew + 8) / 2, (eh + 8) / 2);
-    if (gr > 26) gr = 26;
-    g_faceSprite.fillRoundRect(ex - (ew + 8) / 2, ey - (eh + 8) / 2, ew + 8, eh + 8, gr, glowCol);
-
-    int r = min(ew / 2, eh / 2);
-    if (r > 23) r = 23;
-    g_faceSprite.fillRoundRect(ex - ew / 2, ey - eh / 2, ew, eh, r, irisCol);
-
-    if (eh >= 26) {
-        int pw = min(ew - 16, 28);
-        int ph = min(eh - 16, 36);
-        int px = ex + lookX;
-        int py = ey + lookY;
-        g_faceSprite.fillRoundRect(px - pw / 2, py - ph / 2, pw, ph, min(pw, ph) / 2, pupilCol);
-        // Large primary catchlight + tiny secondary sparkle make the eyes feel genuinely alive
-        g_faceSprite.fillCircle(px - pw / 4, py - ph / 4, 7, TFT_WHITE);
-        g_faceSprite.fillCircle(px + pw / 4, py + ph / 4, 3, TFT_WHITE);
+static void loadFaceFrameToSprite(FaceFrameId id) {
+    if (id >= FACE_FRAME_COUNT) id = FACE_IDLE;
+    if (g_faceFramesPsram[id] && g_faceSprite.getBuffer()) {
+        memcpy(g_faceSprite.getBuffer(), g_faceFramesPsram[id], FACE_FRAME_BYTES);
+    } else {
+        g_faceSprite.fillScreen(TFT_BLACK);
+        g_faceSprite.drawJpg(kFaceJpgData[id], kFaceJpgLen[id], 0, 0);
     }
-}
-
-// Helper: draws 2-layer soft glowing cheeks
-static void drawCheeks(uint16_t outerBlush, uint16_t innerBlush, int yOff = 0) {
-    g_faceSprite.fillEllipse(42, 152 + yOff, 17, 9, outerBlush);
-    g_faceSprite.fillEllipse(42, 152 + yOff, 11, 5, innerBlush);
-    g_faceSprite.fillEllipse(198, 152 + yOff, 17, 9, outerBlush);
-    g_faceSprite.fillEllipse(198, 152 + yOff, 11, 5, innerBlush);
-}
-
-// Helper: draws a crisp 4-point twinkling star sparkle
-static void drawSparkleStar(int cx, int cy, int r, uint16_t col) {
-    if (r < 3) return;
-    g_faceSprite.drawWideLine(cx - r, cy, cx + r, cy, 2.0f, col);
-    g_faceSprite.drawWideLine(cx, cy - r, cx, cy + r, 2.0f, col);
-    g_faceSprite.fillCircle(cx, cy, max(2, r / 3), TFT_WHITE);
-}
-
-// Helper: draws a glossy teardrop / sweat-drop at (x, y)
-static void drawDrop(int x, int y, int r, uint16_t col) {
-    g_faceSprite.fillCircle(x, y, r, col);
-    g_faceSprite.fillTriangle(x - r + 1, y - 2, x + r - 1, y - 2, x, y - r * 2, col);
-    g_faceSprite.fillCircle(x - r / 3, y - 1, max(1, r / 3), TFT_WHITE);
-}
-
-// Helper: draws a glowing crossed-out Wi-Fi icon centered at (cx, cy)
-static void drawNoWifiIcon(int cx, int cy, uint16_t col, uint16_t slashCol) {
-    g_faceSprite.drawArc(cx, cy + 12, 28, 24, 222, 318, col);
-    g_faceSprite.drawArc(cx, cy + 12, 18, 14, 222, 318, col);
-    g_faceSprite.fillCircle(cx, cy + 12, 4, col);
-    g_faceSprite.drawWideLine(cx - 22, cy - 12, cx + 22, cy + 18, 3.5f, slashCol);
 }
 
 static void renderFaceFrame(RobotState state, uint32_t nowMs) {
@@ -294,250 +256,86 @@ static void renderFaceFrame(RobotState state, uint32_t nowMs) {
         return;
     }
     g_clockOnScreen = false;
-    g_faceSprite.fillScreen(TFT_BLACK);
 
-    // Rich neon palette tuned for IPS ST7789
-    const uint16_t cyanBg      = g_tft.color565(3, 12, 20);
-    const uint16_t cyanCol     = g_tft.color565(0, 235, 255);
-    const uint16_t cyanGlow    = g_tft.color565(0, 105, 130);
-    const uint16_t cyanDim     = g_tft.color565(0, 82, 105);
-    const uint16_t cyanDark    = g_tft.color565(0, 38, 52);
+    const uint16_t greenCol = g_tft.color565(45, 255, 150);
+    const uint16_t amberCol = g_tft.color565(255, 195, 45);
+    const uint16_t amberDim = g_tft.color565(100, 68, 12);
+    const uint16_t dimCyan  = g_tft.color565(0, 140, 170);
 
-    const uint16_t greenBg     = g_tft.color565(3, 16, 10);
-    const uint16_t greenCol    = g_tft.color565(45, 255, 150);
-    const uint16_t greenGlow   = g_tft.color565(14, 115, 65);
-    const uint16_t greenDim    = g_tft.color565(15, 95, 55);
-    const uint16_t greenDark   = g_tft.color565(6, 42, 24);
-
-    const uint16_t amberBg     = g_tft.color565(18, 12, 3);
-    const uint16_t amberCol    = g_tft.color565(255, 195, 45);
-    const uint16_t amberGlow   = g_tft.color565(130, 85, 14);
-    const uint16_t amberDim    = g_tft.color565(110, 72, 12);
-    const uint16_t amberDark   = g_tft.color565(48, 30, 6);
-
-    const uint16_t redBg       = g_tft.color565(18, 5, 7);
-    const uint16_t redCol      = g_tft.color565(255, 80, 95);
-    const uint16_t redDim      = g_tft.color565(125, 30, 38);
-    const uint16_t redDark     = g_tft.color565(52, 12, 18);
-
-    const uint16_t sadBg       = g_tft.color565(4, 10, 22);
-    const uint16_t sadCol      = g_tft.color565(90, 175, 255);
-    const uint16_t sadGlow     = g_tft.color565(30, 72, 125);
-
-    const uint16_t blushOuter  = g_tft.color565(120, 32, 65);
-    const uint16_t blushInner  = g_tft.color565(255, 105, 155);
-    const uint16_t tonguePink  = g_tft.color565(255, 110, 145);
-    const uint16_t pupilDark   = g_tft.color565(4, 18, 30);
-
-    // Proportions centered around (120, 120) filling 97% of the 240x240 square screen
-    const int bob    = static_cast<int>(2.5f * sinf(nowMs * 0.0025f));
-    const int leftX  = 72;
-    const int rightX = 168;
-    const int eyeY   = 104 + bob;
-    int eyeW         = 62;
-    int eyeH         = 74;
+    FaceFrameId frame = FACE_IDLE;
 
     switch (state) {
         case STATE_BOOT: {
-            drawVisorFrame(amberBg, amberDim, amberGlow, amberDark);
-            int openH = 26 + static_cast<int>(8.0f * (0.5f + 0.5f * sinf(nowMs * 0.004f)));
-            // Sleepy waking brows + glowing half-open eyes + orbital loading arc
-            g_faceSprite.drawArc(leftX, eyeY - 14, 34, 30, 225, 315, amberCol);
-            g_faceSprite.drawArc(rightX, eyeY - 14, 34, 30, 225, 315, amberCol);
-            drawLivelyEye(leftX, eyeY, 58, openH, 0, 0, amberGlow, amberCol, pupilDark);
-            drawLivelyEye(rightX, eyeY, 58, openH, 0, 0, amberGlow, amberCol, pupilDark);
-            g_faceSprite.fillCircle(FACE_CX, 166 + bob, 8, amberGlow);
-            g_faceSprite.fillCircle(FACE_CX, 166 + bob, 4, amberBg);
-            int dot = (nowMs / 240) % 3;
+            frame = FACE_BLINK;
+            loadFaceFrameToSprite(frame);
+            int dot = (nowMs / 260) % 3;
             for (int i = 0; i < 3; ++i) {
-                g_faceSprite.fillCircle(96 + i * 24, 196, (i == dot) ? 7 : 4, (i == dot) ? amberCol : amberDim);
+                g_faceSprite.fillCircle(96 + i * 24, 226, (i == dot) ? 6 : 4, (i == dot) ? amberCol : amberDim);
             }
             break;
         }
         case STATE_IDLE: {
             if (!g_robotAwake) {
-                // Full-screen peaceful sleeping face (fallback when clock isn't synced yet)
-                drawVisorFrame(cyanBg, cyanDark, cyanDark, g_tft.color565(0, 20, 28));
-                int breathe = static_cast<int>(4.0f * sinf(nowMs * 0.002f));
-                g_faceSprite.drawArc(leftX, eyeY + breathe, 32, 25, 18, 162, cyanDim);
-                g_faceSprite.drawArc(rightX, eyeY + breathe, 32, 25, 18, 162, cyanDim);
-                drawCheeks(g_tft.color565(40, 16, 30), g_tft.color565(75, 28, 50), breathe / 2);
-                g_faceSprite.fillCircle(FACE_CX, 168 + breathe / 2, 8, cyanDim);
-                g_faceSprite.fillCircle(FACE_CX, 168 + breathe / 2, 4, cyanBg);
-                int zPhase = (nowMs / 55) % 44;
-                g_faceSprite.setTextColor(cyanDim);
+                // Sleeping fallback before NTP clock syncs
+                frame = FACE_BLINK;
+                loadFaceFrameToSprite(frame);
+                int zPhase = (nowMs / 55) % 40;
+                g_faceSprite.setTextColor(dimCyan);
                 g_faceSprite.setTextSize(2);
-                g_faceSprite.drawString("z", 180 + zPhase / 4, 62 - zPhase / 2);
+                g_faceSprite.drawString("z", 192 + zPhase / 5, 48 - zPhase / 2);
                 g_faceSprite.setTextSize(3);
-                g_faceSprite.drawString("Z", 196 + zPhase / 3, 44 - zPhase / 2);
+                g_faceSprite.drawString("Z", 206 + zPhase / 4, 30 - zPhase / 2);
                 break;
             }
-            // Awake friendly pet-robot face: glossy 3-layer eyes, natural double-blink, gentle glance, rosy cheeks & warm smile
-            drawVisorFrame(cyanBg, cyanDim, cyanGlow, cyanDark);
-            uint32_t blinkCycle = nowMs % 3800;
-            if (blinkCycle < 80) {
-                eyeH = 74 - static_cast<int>((blinkCycle * 66) / 80);
-            } else if (blinkCycle < 160) {
-                eyeH = 8 + static_cast<int>(((blinkCycle - 80) * 66) / 80);
-            }
-            int lookX = 0;
-            int lookY = 0;
-            uint32_t phase = (nowMs / 2500) % 4;
-            if (phase == 1) { lookX = -7; lookY = -2; }
-            if (phase == 3) { lookX = 7;  lookY = -2; }
-
-            // Soft expressive eyebrows
-            g_faceSprite.drawArc(leftX + lookX / 2, eyeY - 22, 36, 31, 225, 315, cyanCol);
-            g_faceSprite.drawArc(rightX + lookX / 2, eyeY - 22, 36, 31, 225, 315, cyanCol);
-            drawLivelyEye(leftX, eyeY, eyeW, eyeH, lookX, lookY, cyanGlow, cyanCol, pupilDark);
-            drawLivelyEye(rightX, eyeY, eyeW, eyeH, lookX, lookY, cyanGlow, cyanCol, pupilDark);
-            drawCheeks(blushOuter, blushInner, bob / 2);
-            // Warm glowing curved smile
-            g_faceSprite.drawArc(FACE_CX, 150 + bob / 2, 32, 26, 24, 156, cyanGlow);
-            g_faceSprite.drawArc(FACE_CX, 150 + bob / 2, 31, 27, 26, 154, cyanCol);
+            // Awake: natural periodic blink (150 ms every 3.6 s)
+            frame = ((nowMs % 3600) < 150) ? FACE_BLINK : FACE_IDLE;
+            loadFaceFrameToSprite(frame);
             break;
         }
         case STATE_LISTENING: {
-            // Attentive emerald-mint face: pulsing aura, wide sparkly eyes, raised brows, 7-bar glowing equalizer wave
-            drawVisorFrame(greenBg, greenDim, greenGlow, greenDark);
-            int pulse = static_cast<int>(4.0f * sinf(nowMs * 0.012f));
-            int w = 66 + pulse;
-            int h = 78 + pulse;
-            g_faceSprite.drawArc(leftX, eyeY - 28, 38, 32, 218, 322, greenCol);
-            g_faceSprite.drawArc(rightX, eyeY - 28, 38, 32, 218, 322, greenCol);
-            drawLivelyEye(leftX, eyeY - 2, w, h, 0, -2, greenGlow, greenCol, pupilDark);
-            drawLivelyEye(rightX, eyeY - 2, w, h, 0, -2, greenGlow, greenCol, pupilDark);
-            drawCheeks(greenDark, greenDim, 0);
-            // Smooth symmetrical 7-bar glowing audio equalizer
-            for (int i = -3; i <= 3; ++i) {
-                float env = 1.0f - (fabsf(static_cast<float>(i)) * 0.18f);
-                int barH = static_cast<int>((12.0f + 16.0f * fabsf(sinf(nowMs * 0.015f + i * 0.7f))) * env);
-                int bx = FACE_CX + i * 14;
-                g_faceSprite.fillRoundRect(bx - 5, 178 - barH / 2 - 1, 10, barH + 2, 5, greenGlow);
-                g_faceSprite.fillRoundRect(bx - 3, 178 - barH / 2, 6, barH, 3, greenCol);
-            }
+            frame = FACE_LISTENING;
+            loadFaceFrameToSprite(frame);
+            // Subtle bottom emerald audio-listening pulse bar
+            int barW = 48 + static_cast<int>(28.0f * fabsf(sinf(nowMs * 0.012f)));
+            g_faceSprite.fillRoundRect(FACE_CX - barW / 2, 228, barW, 6, 3, greenCol);
             break;
         }
         case STATE_THINKING: {
-            // Thoughtful golden-amber face: glancing eyes, asymmetric brows, cute thinking mouth + rising thought bubbles
-            drawVisorFrame(amberBg, amberDim, amberGlow, amberDark);
-            int scanX = static_cast<int>(10.0f * sinf(nowMs * 0.006f));
-            g_faceSprite.drawWideLine(leftX - 24, eyeY - 46, leftX + 22, eyeY - 38, 4.5f, amberCol);
-            g_faceSprite.drawWideLine(rightX - 22, eyeY - 48, rightX + 24, eyeY - 56, 4.5f, amberCol);
-            drawLivelyEye(leftX, eyeY - 4, 58, 56, scanX, -8, amberGlow, amberCol, pupilDark);
-            drawLivelyEye(rightX, eyeY - 4, 58, 56, scanX, -8, amberGlow, amberCol, pupilDark);
-            // Cute slightly tilted pondering mouth
-            g_faceSprite.drawWideLine(FACE_CX - 18, 170, FACE_CX + 18, 166, 5.0f, amberCol);
-            // 3 rising pulsing thought bubbles on upper-right temple
-            int bPhase = (nowMs / 260) % 3;
-            g_faceSprite.fillCircle(198, 62, (bPhase == 0) ? 6 : 4, (bPhase == 0) ? amberCol : amberDim);
-            g_faceSprite.fillCircle(208, 48, (bPhase == 1) ? 8 : 5, (bPhase == 1) ? amberCol : amberDim);
-            g_faceSprite.fillCircle(196, 32, (bPhase == 2) ? 10 : 6, (bPhase == 2) ? amberCol : amberDim);
+            frame = FACE_THINKING;
+            loadFaceFrameToSprite(frame);
+            int dot = (nowMs / 260) % 3;
+            for (int i = 0; i < 3; ++i) {
+                g_faceSprite.fillCircle(96 + i * 24, 226, (i == dot) ? 6 : 4, (i == dot) ? amberCol : amberDim);
+            }
             break;
         }
         case STATE_SPEAKING: {
-            int bounce = g_speechBouncePx;
-            RobotExpression expr = g_activeExpression;
-            int y = eyeY - (bounce / 3);
-
+            const int bounce = g_speechBouncePx;
+            const RobotExpression expr = g_activeExpression;
             if (g_noInternetFace) {
-                drawVisorFrame(redBg, redDim, amberGlow, redDark);
-                g_faceSprite.drawWideLine(leftX - 24, y - 34, leftX + 20, y - 46, 4.5f, amberCol);
-                g_faceSprite.drawWideLine(rightX - 20, y - 46, rightX + 24, y - 34, 4.5f, amberCol);
-                drawLivelyEye(leftX, y, 54, 48, 0, 5, amberGlow, amberCol, pupilDark);
-                drawLivelyEye(rightX, y, 54, 48, 0, 5, amberGlow, amberCol, pupilDark);
-                drawNoWifiIcon(FACE_CX, 178, amberCol, redCol);
+                frame = FACE_SAD;
+                loadFaceFrameToSprite(frame);
+                drawNoWifiBadge(204, 204);
                 break;
             }
-
             if (expr == EXPR_WAVE || expr == EXPR_HAPPY) {
-                // Radiant joyful face: glowing ^ ^ crescent eyes, twinkling stars, rosy cheeks, D-smile with pink tongue
-                drawVisorFrame(cyanBg, cyanDim, cyanGlow, cyanDark);
-                g_faceSprite.drawArc(leftX, y + 14, 38, 22, 192, 348, cyanGlow);
-                g_faceSprite.drawArc(leftX, y + 14, 35, 25, 195, 345, cyanCol);
-                g_faceSprite.drawArc(rightX, y + 14, 38, 22, 192, 348, cyanGlow);
-                g_faceSprite.drawArc(rightX, y + 14, 35, 25, 195, 345, cyanCol);
-                drawCheeks(blushOuter, blushInner, -4);
-                // Twinkling star sparkles near upper temples
-                int starR = 6 + static_cast<int>(4.0f * fabsf(sinf(nowMs * 0.01f)));
-                drawSparkleStar(34, 62, starR, cyanCol);
-                drawSparkleStar(206, 56, 11 - starR / 2, amberCol);
-                // Open D-shaped happy laughing mouth with pink tongue hint
-                int openH = 14 + bounce;
-                g_faceSprite.fillEllipse(FACE_CX, 166, 36, openH + 2, cyanGlow);
-                g_faceSprite.fillEllipse(FACE_CX, 166, 33, openH, pupilDark);
-                g_faceSprite.fillEllipse(FACE_CX, 166 + openH / 2, 18, max(5, openH / 2), tonguePink);
-                g_faceSprite.fillRect(FACE_CX - 38, 166 - openH - 4, 76, openH + 2, cyanBg);
-                g_faceSprite.drawWideLine(FACE_CX - 33, 164, FACE_CX + 33, 164, 4.0f, cyanCol);
-                g_faceSprite.drawArc(FACE_CX, 164, 35, 31, 10, 170, cyanCol);
+                frame = (bounce >= 7) ? FACE_HAPPY : FACE_SPEAKING;
             } else if (expr == EXPR_SURPRISED) {
-                // Electric surprised face: huge glowing circular eyes, high brows, rosy cheeks, double-ring 'O' mouth
-                drawVisorFrame(cyanBg, cyanDim, cyanGlow, cyanDark);
-                g_faceSprite.drawArc(leftX, y - 36, 36, 30, 210, 330, cyanCol);
-                g_faceSprite.drawArc(rightX, y - 36, 36, 30, 210, 330, cyanCol);
-                int rad = 32 + (bounce / 4);
-                g_faceSprite.fillCircle(leftX, y, rad + 4, cyanGlow);
-                g_faceSprite.fillCircle(leftX, y, rad, cyanCol);
-                g_faceSprite.fillCircle(leftX, y, 14, pupilDark);
-                g_faceSprite.fillCircle(leftX - 5, y - 6, 6, TFT_WHITE);
-                g_faceSprite.fillCircle(leftX + 5, y + 5, 2, TFT_WHITE);
-                g_faceSprite.fillCircle(rightX, y, rad + 4, cyanGlow);
-                g_faceSprite.fillCircle(rightX, y, rad, cyanCol);
-                g_faceSprite.fillCircle(rightX, y, 14, pupilDark);
-                g_faceSprite.fillCircle(rightX - 5, y - 6, 6, TFT_WHITE);
-                g_faceSprite.fillCircle(rightX + 5, y + 5, 2, TFT_WHITE);
-                drawCheeks(blushOuter, blushInner, 2);
-                int mouthR = 14 + (bounce / 2);
-                g_faceSprite.fillCircle(FACE_CX, 176, mouthR + 3, cyanGlow);
-                g_faceSprite.fillCircle(FACE_CX, 176, mouthR, cyanCol);
-                g_faceSprite.fillCircle(FACE_CX, 176, max(6, mouthR - 5), pupilDark);
+                frame = (bounce >= 7) ? FACE_SURPRISED : FACE_SPEAKING;
             } else if (expr == EXPR_SAD) {
-                // Soft periwinkle-blue sad face: sympathetic brows, glossy eyes, glistening teardrop & quivering frown
-                drawVisorFrame(sadBg, sadGlow, sadGlow, g_tft.color565(12, 28, 56));
-                g_faceSprite.drawWideLine(leftX - 26, y - 30, leftX + 20, y - 46, 4.5f, sadCol);
-                g_faceSprite.drawWideLine(rightX - 20, y - 46, rightX + 26, y - 30, 4.5f, sadCol);
-                drawLivelyEye(leftX, y + 4, 54, 52, 0, 7, sadGlow, sadCol, pupilDark);
-                drawLivelyEye(rightX, y + 4, 54, 52, 0, 7, sadGlow, sadCol, pupilDark);
-                int tearY = y + 36 + static_cast<int>(4.0f * sinf(nowMs * 0.008f));
-                drawDrop(leftX - 18, tearY, 6, cyanCol);
-                g_faceSprite.drawArc(FACE_CX, 194 - (bounce / 4), 28, 22, 205, 335, sadCol);
+                frame = (bounce >= 9) ? FACE_SPEAKING : FACE_SAD;
             } else {
-                // EXPR_NEUTRAL: Lively glossy cyan eyes + rosy cheeks + expressive rounded talking mouth
-                drawVisorFrame(cyanBg, cyanDim, cyanGlow, cyanDark);
-                g_faceSprite.drawArc(leftX, y - 24, 36, 31, 225, 315, cyanCol);
-                g_faceSprite.drawArc(rightX, y - 24, 36, 31, 225, 315, cyanCol);
-                drawLivelyEye(leftX, y, eyeW, 68 + (bounce / 3), 0, 0, cyanGlow, cyanCol, pupilDark);
-                drawLivelyEye(rightX, y, eyeW, 68 + (bounce / 3), 0, 0, cyanGlow, cyanCol, pupilDark);
-                drawCheeks(blushOuter, blushInner, 0);
-                int mouthW = 46 + bounce * 2;
-                int mouthH = 12 + bounce;
-                g_faceSprite.fillRoundRect(FACE_CX - mouthW / 2 - 2, 172 - mouthH / 2 - 2,
-                                           mouthW + 4, mouthH + 4, (mouthH + 4) / 2, cyanGlow);
-                g_faceSprite.fillRoundRect(FACE_CX - mouthW / 2, 172 - mouthH / 2,
-                                           mouthW, mouthH, mouthH / 2, cyanCol);
-                if (mouthH > 14) {
-                    g_faceSprite.fillRoundRect(FACE_CX - mouthW / 2 + 6, 172 - mouthH / 2 + 4,
-                                               mouthW - 12, mouthH - 8, (mouthH - 8) / 2, pupilDark);
-                }
+                // EXPR_NEUTRAL: crisp voice-driven lip-sync between SPEAKING and IDLE
+                frame = (bounce >= 5) ? FACE_SPEAKING : FACE_IDLE;
             }
+            loadFaceFrameToSprite(frame);
             break;
         }
         case STATE_ERROR: {
-            drawVisorFrame(redBg, redDim, redDim, redDark);
+            frame = FACE_SAD;
+            loadFaceFrameToSprite(frame);
             if (g_noInternetFace) {
-                g_faceSprite.drawWideLine(leftX - 24, eyeY - 34, leftX + 20, eyeY - 46, 4.5f, amberCol);
-                g_faceSprite.drawWideLine(rightX - 20, eyeY - 46, rightX + 24, eyeY - 34, 4.5f, amberCol);
-                drawLivelyEye(leftX, eyeY, 54, 48, 0, 5, amberGlow, amberCol, pupilDark);
-                drawLivelyEye(rightX, eyeY, 54, 48, 0, 5, amberGlow, amberCol, pupilDark);
-                drawNoWifiIcon(FACE_CX, 178, amberCol, redCol);
-            } else {
-                // Cute dizzy X_X eyes with outer glow + anime forehead sweat-drop + wavy frown
-                g_faceSprite.drawWideLine(leftX - 22, eyeY - 22, leftX + 22, eyeY + 22, 7.0f, redCol);
-                g_faceSprite.drawWideLine(leftX + 22, eyeY - 22, leftX - 22, eyeY + 22, 7.0f, redCol);
-                g_faceSprite.drawWideLine(rightX - 22, eyeY - 22, rightX + 22, eyeY + 22, 7.0f, redCol);
-                g_faceSprite.drawWideLine(rightX + 22, eyeY - 22, rightX - 22, eyeY + 22, 7.0f, redCol);
-                drawDrop(196, 56 + bob, 7, cyanCol);
-                g_faceSprite.drawArc(FACE_CX, 194, 30, 24, 205, 335, redCol);
+                drawNoWifiBadge(204, 204);
             }
             break;
         }
@@ -601,7 +399,19 @@ static void displayTask(void* param) {
 
     g_faceSprite.setPsram(true);
     g_faceSprite.setColorDepth(16);
-    g_displayReady = (g_faceSprite.createSprite(FACE_W, FACE_H) != nullptr);
+    if (g_faceSprite.createSprite(FACE_W, FACE_H) != nullptr) {
+        // Pre-decode all 8 240x240 toddler JPEGs once into PSRAM (~920 KB) for instant 30 FPS switching
+        for (uint8_t i = 0; i < FACE_FRAME_COUNT; ++i) {
+            g_faceSprite.fillScreen(TFT_BLACK);
+            g_faceSprite.drawJpg(kFaceJpgData[i], kFaceJpgLen[i], 0, 0);
+            uint8_t* slot = static_cast<uint8_t*>(ps_malloc(FACE_FRAME_BYTES));
+            if (slot && g_faceSprite.getBuffer()) {
+                memcpy(slot, g_faceSprite.getBuffer(), FACE_FRAME_BYTES);
+                g_faceFramesPsram[i] = slot;
+            }
+        }
+        g_displayReady = true;
+    }
 
     while (true) {
         uint32_t nowMs = millis();
@@ -911,7 +721,7 @@ static void calibrateNoiseFloor() {
 // #4 Non-blocking boot hardware self-test (warn-only; never halts boot)
 static void runBootSelfTest() {
     uint32_t waitStart = millis();
-    while (!g_displayReady && (millis() - waitStart) < 500) {
+    while (!g_displayReady && (millis() - waitStart) < 1500) {
         delay(10);
     }
     int16_t probe[IO_CHUNK_SAMPLES];
