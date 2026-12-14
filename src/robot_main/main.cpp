@@ -782,6 +782,60 @@ static size_t captureVadUtteranceFromPreroll() {
     return recorded;
 }
 
+// Trims leading/trailing quiet frames from g_recordPsramBuf in place while keeping 150 ms
+// padding on each side. Safe fallback: returns original sampleCount if nothing can be trimmed.
+static size_t trimSilenceFromRecording(int16_t* buf, size_t sampleCount) {
+    if (!buf || sampleCount <= MIN_VALID_SAMPLES) {
+        return sampleCount;
+    }
+    const size_t frameLen = IO_CHUNK_SAMPLES; // 256 samples = 16 ms @ 16 kHz
+    const size_t padSamples = (MIC_SAMPLE_RATE * 150U) / 1000U; // 150 ms padding each side
+    const int32_t trimThresh = max<int32_t>(800, g_vadThresholdRms / 2);
+
+    bool found = false;
+    size_t firstActive = 0;
+    size_t lastActiveEnd = 0;
+
+    for (size_t pos = 0; pos < sampleCount; pos += frameLen) {
+        size_t n = sampleCount - pos;
+        if (n > frameLen) n = frameLen;
+        uint64_t sumSq = 0;
+        for (size_t i = 0; i < n; ++i) {
+            int32_t s = buf[pos + i];
+            sumSq += static_cast<uint64_t>(s * s);
+        }
+        int32_t rms = (n > 0) ? static_cast<int32_t>(sqrtf(static_cast<float>(sumSq) / n)) : 0;
+        if (rms >= trimThresh) {
+            if (!found) {
+                firstActive = pos;
+                found = true;
+            }
+            lastActiveEnd = pos + n;
+        }
+    }
+    if (!found) {
+        return sampleCount;
+    }
+
+    size_t startSample = (firstActive > padSamples) ? (firstActive - padSamples) : 0;
+    size_t endSample   = (lastActiveEnd + padSamples < sampleCount) ? (lastActiveEnd + padSamples) : sampleCount;
+    if (endSample <= startSample) {
+        return sampleCount;
+    }
+    size_t newCount = endSample - startSample;
+    // Only trim if result stays valid and saves at least 100 ms (1600 samples)
+    if (newCount < MIN_VALID_SAMPLES || (newCount + 1600U) >= sampleCount) {
+        return sampleCount;
+    }
+    if (startSample > 0) {
+        memmove(buf, buf + startSample, newCount * sizeof(int16_t));
+    }
+    const unsigned oldMs = static_cast<unsigned>(sampleCount / (MIC_SAMPLE_RATE / 1000U));
+    const unsigned newMs = static_cast<unsigned>(newCount / (MIC_SAMPLE_RATE / 1000U));
+    Serial.printf("[VAD] Trimmed silence: %u ms -> %u ms (saved %u ms)\n", oldMs, newMs, oldMs - newMs);
+    return newCount;
+}
+
 #include "wake_word.h"
 #include "direct_mode.h"
 
@@ -873,6 +927,7 @@ static void processTalkTurn(size_t sampleCount) {
         return;
     }
     g_turnBusy = true;
+    sampleCount = trimSilenceFromRecording(g_recordPsramBuf, sampleCount);
     if (g_cfg.mode == "direct") {
         processDirectTurn(sampleCount);
     } else {
