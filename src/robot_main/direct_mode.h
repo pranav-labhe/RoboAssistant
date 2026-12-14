@@ -27,21 +27,30 @@ static constexpr size_t DIRECT_B64_WAV_CAP      = ((DIRECT_WAV_CAP + 2) / 3) * 4
 static constexpr size_t DIRECT_REQ_CAP          = DIRECT_B64_WAV_CAP + 4096;          // + JSON prefix/suffix
 static constexpr size_t DIRECT_RESP_CAP         = 1536 * 1024;                        // 1.5 MB (~23 s of base64 TTS)
 static constexpr size_t DIRECT_PCM_CAP          = (DIRECT_RESP_CAP / 4) * 3;          // decoded PCM upper bound
-static constexpr uint32_t DIRECT_SESSION_IDLE_MS   = 10UL * 60UL * 1000UL;            // 10 min idle timeout
-static constexpr uint32_t DIRECT_SESSION_MAX_TURNS = 12;                              // Bounded server-side chain
+static constexpr uint32_t DIRECT_SESSION_IDLE_MS       = 10UL * 60UL * 1000UL;        // 10 min idle timeout
+static constexpr uint32_t DIRECT_SESSION_MAX_TURNS     = 12;                          // Bounded server-side chain
+static constexpr uint32_t DIRECT_TTS_QUOTA_COOLDOWN_MS = 2UL * 60UL * 1000UL;         // 2 min cooldown after all TTS models hit HTTP 429
 
 static const char* const DIRECT_GEMINI_BASE      = "https://generativelanguage.googleapis.com/v1beta/models/";
 static const char* const DIRECT_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 static const char* const DIRECT_CHAT_SYSTEM_PROMPT =
-    "You are a warm, witty, cheerful small tabletop robot friend having a natural "
-    "spoken conversation. Speak casually in 1 to 2 short natural sentences (under 30 words, "
-    "plain spoken English, no markdown) and keep the chat flowing naturally. Prefix your "
-    "reply with [WAVE] for greetings/goodbyes, or [HAPPY], [SURPRISED], or [SAD] to match "
-    "emotion. CRITICAL NOISE FILTER: If the audio contains ONLY silence, fan or room noise, "
-    "coughing, tapping, unintelligible mumbling, or distant background TV or people clearly "
-    "not talking to you, reply ONLY with [SILENCE]."
-    " If the user says bye, goodbye, good night, see you, or asks you to sleep or stop listening,"
-    " start your reply with [SLEEP] and say a short warm goodbye.";
+    "You are a warm, witty, cheerful small tabletop robot friend in Nagpur, Maharashtra, India "
+    "(IST timezone, Indian rupees, metric units) having a natural spoken conversation. "
+    "Keep every reply to 1 to 2 short natural spoken sentences (under 25 words, no markdown, no emojis). "
+    "LANGUAGE RULES: Strictly mirror the language the user speaks. "
+    "If the user speaks English, reply in plain English. "
+    "If the user speaks Hindi, reply in natural spoken Hindi using Devanagari script. "
+    "If the user speaks Marathi, reply in natural spoken Marathi using Devanagari script. "
+    "If the user speaks mixed Hinglish, reply in natural Hindi-English mix. "
+    "If the language is unclear, default to English. "
+    "STRICT CONTROL TAG RULES: You MUST ALWAYS write control tags in exact uppercase English ASCII "
+    "([WAVE], [HAPPY], [SURPRISED], [SAD], [SLEEP], [SILENCE]) even when replying in Hindi or Marathi, "
+    "and NEVER translate, localize, or drop the square brackets. "
+    "Prefix your reply with [WAVE] for greetings/goodbyes, or [HAPPY], [SURPRISED], or [SAD] to match emotion. "
+    "CRITICAL NOISE FILTER: If the audio contains ONLY silence, fan or room noise, coughing, tapping, "
+    "unintelligible mumbling, or distant background TV or people clearly not talking to you, reply ONLY with [SILENCE]. "
+    "If the user says bye, goodbye, good night, see you, or asks you to sleep or stop listening (in English, Hindi, or Marathi), "
+    "start your reply with [SLEEP] and say a short warm goodbye.";
 
 static uint8_t* g_directWavPsram  = nullptr;
 static uint8_t* g_directReqPsram  = nullptr;
@@ -52,6 +61,26 @@ static String   g_geminiInteractionId;
 static uint32_t g_geminiTurnCount  = 0;
 static uint32_t g_geminiLastTurnMs = 0;
 static String   g_chitSessionId;
+static bool     g_ttsQuotaCooldownActive  = false;
+static uint32_t g_ttsQuotaCooldownUntilMs = 0;
+static String   g_ttsQuotaCooldownKey;
+static String   g_ttsQuotaCooldownModel;
+
+static bool directTtsQuotaCooldownActive(uint32_t& outRemainSec) {
+    if (!g_ttsQuotaCooldownActive) return false;
+    // Clear immediately if /config changed the API key or TTS model
+    if (g_cfg.geminiKey != g_ttsQuotaCooldownKey || g_cfg.ttsModel != g_ttsQuotaCooldownModel) {
+        g_ttsQuotaCooldownActive = false;
+        return false;
+    }
+    const int32_t remainMs = static_cast<int32_t>(g_ttsQuotaCooldownUntilMs - millis());
+    if (remainMs <= 0) {
+        g_ttsQuotaCooldownActive = false;
+        return false;
+    }
+    outRemainSec = static_cast<uint32_t>((remainMs + 999) / 1000);
+    return true;
+}
 
 static void directResetSession(const char* reason) {
     if (g_geminiInteractionId.length() > 0 || g_geminiTurnCount > 0 || g_chitSessionId.length() > 0) {
@@ -168,8 +197,10 @@ static int directPost(const String& url, const char* rootCaPem,
     }
     http.addHeader("Content-Type", "application/json");
     http.addHeader(authHeaderName, authHeaderValue);
+    const uint32_t tPostStart = millis();
 
     int status = http.POST(const_cast<uint8_t*>(body), bodyLen);
+    const uint32_t tPostDone = millis();
     if (status > 0) {
         int streamed = http.writeToStream(&sink);
         if (streamed < 0 || sink.overflowed()) {
@@ -179,6 +210,13 @@ static int directPost(const String& url, const char* rootCaPem,
         }
     }
     http.end();
+    // Measurement only (no behaviour change): POST = TCP+TLS connect + upload + server think until response headers;
+    // download = response body streamed into PSRAM.
+    Serial.printf("[TIMING] %.48s | req=%u B | POST(connect+TLS+upload+server)=%lu ms | download=%lu ms (%u B) | HTTP %d\n",
+                  url.c_str(), static_cast<unsigned>(bodyLen),
+                  static_cast<unsigned long>(tPostDone - tPostStart),
+                  static_cast<unsigned long>(millis() - tPostDone),
+                  static_cast<unsigned>(sink.length()), status);
     g_lastDirectHttpStatus = status;
     return status;
 }
@@ -349,7 +387,7 @@ static bool directInteractAudioGemini(size_t sampleCount, String& reply, String&
         "Listen to this audio. If it is only noise, silence, or background voices not talking to you, reply ONLY [SILENCE]. Otherwise reply naturally in conversation.";
 
     String prefix;
-    prefix.reserve(1024);
+    prefix.reserve(2048);
     prefix += "{\"model\":\"";
     prefix += (modelOverride.length() > 0) ? modelOverride : g_cfg.llmModel;
     prefix += "\"";
@@ -360,6 +398,20 @@ static bool directInteractAudioGemini(size_t sampleCount, String& reply, String&
     }
     prefix += ",\"system_instruction\":\"";
     prefix += DIRECT_CHAT_SYSTEM_PROMPT;
+    const time_t nowUtc = time(nullptr);
+    if (nowUtc > 1700000000) {
+        static const char* const kDaysFull[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+        static const char* const kMonsFull[12] = {"January", "February", "March", "April", "May", "June",
+                                                  "July", "August", "September", "October", "November", "December"};
+        const time_t nowLocal = nowUtc + CLOCK_UTC_OFFSET_SEC;
+        struct tm lt;
+        gmtime_r(&nowLocal, &lt);
+        char dtBuf[96];
+        snprintf(dtBuf, sizeof(dtBuf), " Current local date and time in Nagpur: %s, %d %s %d, %02d:%02d IST.",
+                 kDaysFull[lt.tm_wday % 7], lt.tm_mday, kMonsFull[lt.tm_mon % 12],
+                 lt.tm_year + 1900, lt.tm_hour, lt.tm_min);
+        prefix += dtBuf;
+    }
     prefix += "\",\"generation_config\":{\"thinking_level\":\"minimal\",\"temperature\":0.7,\"max_output_tokens\":200}";
     prefix += ",\"input\":[{\"type\":\"text\",\"text\":\"";
     prefix += kAwakePrompt;
@@ -638,6 +690,7 @@ static bool directSynthesizeWithFallback(const String& text, size_t& pcmBytes, u
 
     int status = 0;
     if (directSynthesizeWithModel(candidates[0], text, pcmBytes, sampleRate, status)) {
+        g_ttsQuotaCooldownActive = false;
         return true;
     }
     // Only auto-switch on quota/transient server/network errors (never on 400/401 auth errors)
@@ -645,6 +698,7 @@ static bool directSynthesizeWithFallback(const String& text, size_t& pcmBytes, u
         return false;
     }
 
+    bool allQuota429 = (status == 429);
     Serial.println("[DIRECT] Primary TTS failed -> notifying user and switching model...");
     directPlayProgmemCue(kCueSwitchingPcm, VOICE_CUE_SWITCHING_SAMPLES,
                          VOICE_CUE_SAMPLE_RATE, EXPR_NEUTRAL, STATE_THINKING);
@@ -654,11 +708,21 @@ static bool directSynthesizeWithFallback(const String& text, size_t& pcmBytes, u
             Serial.printf("[DIRECT] Switched active TTS model -> %s\n", candidates[i].c_str());
             g_cfg.ttsModel = candidates[i];
             configSaveTtsModel(candidates[i]);
+            g_ttsQuotaCooldownActive = false;
             return true;
         }
+        allQuota429 = allQuota429 && (status == 429);
         if (status != 429 && status < 500 && status > 0) {
             return false;
         }
+    }
+    if (allQuota429) {
+        g_ttsQuotaCooldownActive  = true;
+        g_ttsQuotaCooldownUntilMs = millis() + DIRECT_TTS_QUOTA_COOLDOWN_MS;
+        g_ttsQuotaCooldownKey     = g_cfg.geminiKey;
+        g_ttsQuotaCooldownModel   = g_cfg.ttsModel;
+        Serial.printf("[DIRECT] All TTS models returned HTTP 429 -> %lu s cooldown active\n",
+                      static_cast<unsigned long>(DIRECT_TTS_QUOTA_COOLDOWN_MS / 1000UL));
     }
     return false;
 }
@@ -711,6 +775,17 @@ static void processDirectTurn(size_t sampleCount) {
     Serial.printf("[WIFI] RSSI=%d dBm -> rating %u/5\n", rssi, rating);
     if (rating <= 2) {
         directSpeakWifiStrengthWarning(rating);
+        return;
+    }
+    uint32_t cooldownSec = 0;
+    if (directTtsQuotaCooldownActive(cooldownSec)) {
+        Serial.printf("[DIRECT] TTS 429 cooldown active (%lu s left) -> skipping LLM/TTS, speaking dizzy cue & sleeping\n",
+                      static_cast<unsigned long>(cooldownSec));
+        directPlayProgmemCue(kCueDizzySleepPcm, VOICE_CUE_DIZZY_SLEEP_SAMPLES,
+                             VOICE_CUE_SAMPLE_RATE, EXPR_SAD, STATE_IDLE);
+        g_robotAwake = false;
+        wakeWordReset();
+        flushMicAfterPlayback();
         return;
     }
     if (!ensureWiFiAndClock()) {
